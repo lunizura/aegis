@@ -1,0 +1,869 @@
+"""Agent tools.  Every path is confined to the workspace and every
+secret-file access is denied unless the user whitelisted it this session.
+"""
+from __future__ import annotations
+
+import fnmatch
+import ipaddress
+import json
+import math
+import os
+import re
+import signal
+import socket
+import stat as stat_mod
+import subprocess
+import tempfile
+import threading
+from pathlib import Path
+from typing import Callable, Optional
+
+from .sandbox import plan_shell, sandbox_status
+from .safety import (SafetyError, assert_shell_allowed, check_secret_path,
+                     confine_path, is_secret_path, redact_secrets,
+                     resolve_workspace, validate_endpoint)
+
+MAX_OUTPUT_CHARS = 20_000
+MAX_READ_BYTES = 512_000
+MAX_WRITE_CHARS = 2_000_000
+MAX_SHELL_OUTPUT_BYTES = 1_000_000
+_SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv",
+              ".tox", "dist", "build", ".idea"}
+
+WRITE_TOOLS = {"write_file", "edit_file"}
+SHELL_TOOLS = {"run_shell"}
+# web_fetch always needs approval except in full-auto mode (caller decides).
+
+# Decoded file contents for search_code, shared across executors (the
+# HTTP layer builds a fresh ToolExecutor per request).  Keyed by absolute
+# path, validated by (mtime_ns, size) on every hit, so edits — ours or
+# external — are never served stale.  ``None`` text caches the
+# "unreadable / not UTF-8" verdict under the same validation.  Bounded:
+# the whole cache is dropped rather than evicting entry by entry.
+_SEARCH_CACHE: dict[str, tuple[int, int, Optional[str]]] = {}
+_SEARCH_CACHE_BYTES = 0
+_SEARCH_CACHE_MAX_BYTES = 32 * 1024 * 1024
+_SEARCH_CACHE_LOCK = threading.Lock()
+
+
+def _search_cache_get(path: str, mtime_ns: int, size: int):
+    with _SEARCH_CACHE_LOCK:
+        entry = _SEARCH_CACHE.get(path)
+    if entry is not None and entry[0] == mtime_ns and entry[1] == size:
+        return entry[2], True
+    return None, False
+
+
+def _search_cache_put(path: str, mtime_ns: int, size: int,
+                      text: Optional[str]) -> None:
+    global _SEARCH_CACHE_BYTES
+    with _SEARCH_CACHE_LOCK:
+        old = _SEARCH_CACHE.pop(path, None)
+        if old is not None and old[2]:
+            _SEARCH_CACHE_BYTES -= len(old[2])
+        if _SEARCH_CACHE_BYTES + (len(text) if text else 0) \
+                > _SEARCH_CACHE_MAX_BYTES:
+            _SEARCH_CACHE.clear()
+            _SEARCH_CACHE_BYTES = 0
+        _SEARCH_CACHE[path] = (mtime_ns, size, text)
+        if text:
+            _SEARCH_CACHE_BYTES += len(text)
+
+
+def invalidate_search_cache(path: str | Path) -> None:
+    """Drop one cached file (called after our own writes)."""
+    global _SEARCH_CACHE_BYTES
+    with _SEARCH_CACHE_LOCK:
+        old = _SEARCH_CACHE.pop(str(path), None)
+        if old is not None and old[2]:
+            _SEARCH_CACHE_BYTES -= len(old[2])
+
+
+def _regex_required_literal(query: str) -> Optional[str]:
+    """Longest literal substring every match of *query* must contain.
+
+    Conservative top-level scan used as a search precheck (``find`` is
+    far cheaper than a regex scan of every file): groups, classes and
+    escapes break literal runs, a quantifier makes the preceding char
+    optional, and top-level alternation means nothing is mandatory.
+    Returns None when no run of >= 2 chars is guaranteed.
+    """
+    if "(?i" in query:  # case-insensitive: literal find would miss
+        return None
+    runs, current, depth, i = [], [], 0, 0
+    while i < len(query):
+        char = query[i]
+        if char == "\\" and i + 1 < len(query):
+            nxt = query[i + 1]
+            if depth == 0 and not nxt.isalnum():
+                current.append(nxt)  # escaped punctuation is literal
+            else:
+                runs.append("".join(current)); current = []
+            i += 2
+            continue
+        if char == "(":
+            depth += 1
+            runs.append("".join(current)); current = []
+        elif char == ")":
+            depth = max(0, depth - 1)
+            runs.append("".join(current)); current = []
+        elif depth > 0:
+            pass  # group contents are not provably mandatory
+        elif char == "|":
+            return None
+        elif char in "*+?":
+            if current:
+                current.pop()  # quantified char may be absent/repeated
+            runs.append("".join(current)); current = []
+        elif char == "{":
+            if current:
+                current.pop()
+            runs.append("".join(current)); current = []
+            end = query.find("}", i)
+            i = end if end != -1 else i
+        elif char in ".[]^$":
+            runs.append("".join(current)); current = []
+            if char == "[":  # skip the class
+                end = query.find("]", i + 1)
+                i = end if end != -1 else i
+        else:
+            current.append(char)
+        i += 1
+    runs.append("".join(current))
+    best = max(runs, key=len, default="")
+    return best if len(best) >= 2 else None
+
+
+def _schema(name, description, properties, required):
+    return {"type": "function", "function": {
+        "name": name, "description": description,
+        "parameters": {"type": "object", "properties": properties,
+                       "required": required}}}
+
+
+TOOL_SCHEMAS = [
+    _schema("read_file", "Read a UTF-8 text file inside the workspace.",
+            {"path": {"type": "string"}}, ["path"]),
+    _schema("write_file", "Create or overwrite a file inside the workspace.",
+            {"path": {"type": "string"}, "content": {"type": "string"}},
+            ["path", "content"]),
+    _schema("edit_file", "Replace an exact string in a file (must match once "
+                         "unless replace_all is true).",
+            {"path": {"type": "string"}, "old_text": {"type": "string"},
+             "new_text": {"type": "string"},
+             "replace_all": {"type": "boolean"}},
+            ["path", "old_text", "new_text"]),
+    _schema("list_dir", "List a directory inside the workspace.",
+            {"path": {"type": "string"}}, []),
+    _schema("search_code", "Search file contents (literal by default).",
+            {"query": {"type": "string"}, "path": {"type": "string"},
+             "glob": {"type": "string"}, "regex": {"type": "boolean"}},
+            ["query"]),
+    _schema("run_shell", "Run a shell command with cwd=workspace "
+                         "(OS-sandboxed to the workspace, network off, "
+                         "when a sandbox is available).",
+            {"command": {"type": "string"}, "timeout": {"type": "number"}}, ["command"]),
+    _schema("git_status", "git status --porcelain in the workspace.", {}, []),
+    _schema("git_diff", "git diff in the workspace.",
+            {"path": {"type": "string"}}, []),
+    _schema("web_fetch", "Fetch an https URL as text (approval-gated).",
+            {"url": {"type": "string"}}, ["url"]),
+    _schema("todo_write", "Replace the task todo list.",
+            {"todos": {"type": "array", "items": {"type": "object",
+                        "properties": {"text": {"type": "string"},
+                                       "status": {"type": "string"}},
+                        "required": ["text"]}}}, ["todos"]),
+]
+TOOL_NAMES = {s["function"]["name"] for s in TOOL_SCHEMAS}
+
+
+class ToolExecutor:
+    def __init__(self, workspace: str | Path, whitelist=None, audit=None,
+                 configured_secrets=None,
+                 on_before_write: Optional[Callable[[Path], None]] = None,
+                 allow_web_fetch: bool = False,
+                 sandbox_mode: str = "auto",
+                 sandbox_network: bool = False):
+        self.workspace = resolve_workspace(workspace)
+        self.whitelist = set(whitelist or ())
+        self.audit = audit
+        self.configured_secrets = list(configured_secrets or ())
+        self.on_before_write = on_before_write
+        self.allow_web_fetch = allow_web_fetch
+        self.sandbox_mode = sandbox_mode
+        self.sandbox_network = bool(sandbox_network)
+        self.todos: list[dict] = []
+
+    def sandbox_status(self) -> dict:
+        """Effective OS-sandbox state for this executor (API/UI badge)."""
+        return sandbox_status(self.sandbox_mode, self.sandbox_network,
+                              workspace=self.workspace)
+
+    # -- helpers -----------------------------------------------------------
+    def _confine(self, path: str | Path = ".") -> Path:
+        return confine_path(self.workspace, path or ".")
+
+    def _rel(self, path: Path) -> str:
+        try:
+            return str(path.relative_to(self.workspace)) or "."
+        except ValueError:
+            return str(path)
+
+    def _cap(self, text: str) -> str:
+        text = redact_secrets(text, self.configured_secrets)
+        if len(text) > MAX_OUTPUT_CHARS:
+            # Head + tail: the end of shell/test output usually carries
+            # the error or summary, which head-only truncation hid.
+            head = MAX_OUTPUT_CHARS * 3 // 4
+            tail = MAX_OUTPUT_CHARS - head
+            omitted = len(text) - MAX_OUTPUT_CHARS
+            text = (text[:head]
+                    + f"\n[... truncated at {MAX_OUTPUT_CHARS} chars; "
+                      f"{omitted} chars omitted ...]\n"
+                    + text[-tail:])
+        return text
+
+    # -- dispatch ----------------------------------------------------------
+    def dispatch(self, name: str, arguments: Optional[dict] = None) -> dict:
+        if not isinstance(arguments, dict):
+            arguments = {} if arguments is None else {"_invalid": arguments}
+        if name not in TOOL_NAMES:
+            return {"ok": False, "name": name,
+                    "output": f"unknown tool: {name}", "error": "unknown_tool"}
+        try:
+            output = getattr(self, name)(**arguments)
+            result = {"ok": True, "name": name, "output": self._cap(str(output))}
+        except TypeError as exc:
+            result = {"ok": False, "name": name,
+                      "output": f"bad arguments for {name}: {exc}",
+                      "error": "bad_arguments"}
+        except Exception as exc:  # a tool bug/hostile input must not
+            # kill the agent loop or leave a tool_call unanswered.
+            result = {"ok": False, "name": name,
+                      "output": redact_secrets(str(exc),
+                                                self.configured_secrets),
+                      "error": type(exc).__name__}
+        if self.audit:
+            try:
+                self.audit.log(
+                    "tool_call", tool=name, ok=result["ok"],
+                    # Redact first, truncate second: truncating first
+                    # could leave a partial secret in the log.
+                    arguments=redact_secrets(
+                        json.dumps(arguments, default=str),
+                        self.configured_secrets)[:1000])
+            except Exception:
+                pass  # audit failure must not mask the tool result
+        return result
+
+    # -- file tools --------------------------------------------------------
+    @staticmethod
+    def _check_regular_file(target: Path, path) -> os.stat_result:
+        """Regular files only: FIFOs/devices would block or stream
+        forever, and a hardlink (nlink>1) may alias a file outside the
+        workspace that resolve() cannot see."""
+        try:
+            st = target.stat()
+        except OSError:
+            raise SafetyError(f"not a file: {path}") from None
+        if not stat_mod.S_ISREG(st.st_mode):
+            raise SafetyError(f"not a regular file: {path}")
+        if st.st_nlink > 1:
+            raise SafetyError(
+                f"refusing hardlinked file (may alias outside the "
+                f"workspace): {path}")
+        return st
+
+    def _check_write_target(self, target: Path, path) -> None:
+        check_secret_path(target, self.whitelist)
+        # Writing .git/hooks/* or .git/config is code execution /
+        # credential theft on the user's next git command, whatever
+        # the approval mode.  (Reading .git/config is already secret.)
+        rel_parts = [p.lower() for p in
+                     target.relative_to(self.workspace).parts] \
+            if target != self.workspace else []
+        if ".git" in rel_parts:
+            raise SafetyError(
+                f"refusing to write inside .git/: {path}")
+
+    @staticmethod
+    def _atomic_write(target: Path, content: str) -> None:
+        """Write via a temp file in the same directory + os.replace:
+        no half-written files, and replacing (not truncating) breaks
+        any hardlink alias instead of modifying the aliased file."""
+        mode = None
+        try:
+            mode = stat_mod.S_IMODE(target.stat().st_mode)
+        except OSError:
+            pass
+        fd, tmp_name = tempfile.mkstemp(dir=str(target.parent),
+                                        prefix=".aegis-tmp-")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(content)
+            if mode is not None:
+                os.chmod(tmp_name, mode)
+            os.replace(tmp_name, target)
+        finally:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+
+    def read_file(self, path: str) -> str:
+        target = self._confine(path)
+        check_secret_path(target, self.whitelist)
+        self._check_regular_file(target, path)
+        with open(target, "rb") as fh:  # never read past the cap
+            data = fh.read(MAX_READ_BYTES + 1)
+        truncated = len(data) > MAX_READ_BYTES
+        data = data[:MAX_READ_BYTES]
+        if b"\0" in data:
+            raise SafetyError(f"binary file refused: {path}")
+        text = data.decode("utf-8", "replace")
+        if truncated:
+            text += "\n[... truncated]"
+        return text
+
+    def write_file(self, path: str, content: str) -> str:
+        if not isinstance(content, str):
+            raise SafetyError("write_file content must be a string")
+        if len(content) > MAX_WRITE_CHARS:
+            raise SafetyError(
+                f"write_file content too large ({len(content)} chars)")
+        target = self._confine(path)
+        self._check_write_target(target, path)
+        if target.is_dir():
+            raise SafetyError(f"path is a directory: {path}")
+        if self.on_before_write:
+            self.on_before_write(target)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        # Re-confine + re-check after mkdir in case a parent was a
+        # symlink race.
+        target = self._confine(target)
+        self._check_write_target(target, path)
+        self._atomic_write(target, content)
+        invalidate_search_cache(target)
+        return f"wrote {len(content)} chars to {self._rel(target)}"
+
+    def edit_file(self, path: str, old_text: str, new_text: str,
+                  replace_all: bool = False) -> str:
+        if not isinstance(old_text, str) or not isinstance(new_text, str):
+            raise SafetyError("edit_file old_text/new_text must be strings")
+        if not old_text:
+            raise SafetyError("edit_file old_text must not be empty")
+        if len(new_text) > MAX_WRITE_CHARS:
+            raise SafetyError("edit_file new_text too large")
+        target = self._confine(path)
+        self._check_write_target(target, path)
+        st = self._check_regular_file(target, path)
+        if st.st_size > MAX_READ_BYTES * 4:
+            raise SafetyError(f"file too large to edit: {path}")
+        original = target.read_text(encoding="utf-8")
+        count = original.count(old_text)
+        if count == 0:
+            raise SafetyError(f"old_text not found in {path}")
+        if count > 1 and not replace_all:
+            raise SafetyError(
+                f"old_text matches {count} times in {path}; "
+                "make it unique or set replace_all")
+        if self.on_before_write:
+            self.on_before_write(target)
+        self._atomic_write(
+            target,
+            original.replace(old_text, new_text) if replace_all
+            else original.replace(old_text, new_text, 1))
+        invalidate_search_cache(target)
+        return f"edited {self._rel(target)} ({count if replace_all else 1} replacement)"
+
+    @staticmethod
+    def _scan_sorted(target: Path, case_insensitive: bool = True) -> list:
+        """Directory entries sorted by name, via one scandir pass.
+
+        DirEntry caches type/stat from the directory read, so listing a
+        5k-file directory no longer stats every child two or three times
+        through Path objects.
+        """
+        with os.scandir(target) as it:
+            entries = list(it)
+        if case_insensitive:
+            entries.sort(key=lambda e: e.name.lower())
+        else:  # search walk: deterministic order is enough
+            entries.sort(key=lambda e: e.name)
+        return entries
+
+    @staticmethod
+    def _entry_kind_size(entry) -> tuple[str, Optional[int]]:
+        try:
+            if entry.is_dir():
+                return "dir", None
+            if entry.is_file():
+                return "file", entry.stat().st_size
+        except OSError:
+            pass
+        return "file", None
+
+    @staticmethod
+    def _entry_is_secret(entry) -> bool:
+        """Secret check on the entry *and* its symlink target, so a
+        link named notes.txt pointing at .env is flagged as secret."""
+        if is_secret_path(entry.path):
+            return True
+        try:
+            if entry.is_symlink():
+                return is_secret_path(Path(entry.path).resolve())
+        except OSError:
+            pass
+        return False
+
+    def list_dir(self, path: str = ".") -> str:
+        target = self._confine(path)
+        if not target.is_dir():
+            raise SafetyError(f"not a directory: {path}")
+        entries = []
+        for entry in self._scan_sorted(target):
+            kind, size = self._entry_kind_size(entry)
+            note = " [secret: blocked]" if self._entry_is_secret(entry) else ""
+            entries.append(f"{kind}\t{entry.name}"
+                           + (f"\t{size}B" if size is not None else "") + note)
+        return "\n".join(entries) or "(empty)"
+
+    def list_entries(self, path: str = ".", limit: Optional[int] = None,
+                     offset: int = 0) -> list[dict]:
+        """Structured listing for the HTTP API (one directory level).
+
+        ``limit``/``offset`` page the sorted listing; only the returned
+        page is stat'ed, so a huge directory costs one scandir + sort.
+        """
+        entries, _total = self.list_entries_paged(path, limit, offset)
+        return entries
+
+    def list_entries_paged(self, path: str = ".",
+                           limit: Optional[int] = None,
+                           offset: int = 0) -> tuple[list[dict], int]:
+        target = self._confine(path)
+        if not target.is_dir():
+            raise SafetyError(f"not a directory: {path}")
+        scanned = self._scan_sorted(target)
+        total = len(scanned)
+        offset = max(0, int(offset or 0))
+        page = scanned[offset:] if limit is None \
+            else scanned[offset:offset + max(0, int(limit))]
+        base = self._rel(target)
+        out = []
+        for entry in page:
+            kind, size = self._entry_kind_size(entry)
+            out.append({"name": entry.name,
+                        "path": entry.name if base == "."
+                                else f"{base}/{entry.name}",
+                        "type": kind, "size": size,
+                        "secret": self._entry_is_secret(entry)})
+        return out, total
+
+    def _walk_files(self, root: Path):
+        """Yield (path, name, mtime_ns, size, nlink, is_symlink).
+
+        Skip-dirs are pruned instead of walked-then-filtered (rglob
+        descended into node_modules/.git in full), and symlinked dirs
+        are not followed, matching Path.rglob.  Streaming, so a search
+        that hits its result cap stops walking immediately.
+        """
+        stack: list = []
+        try:
+            stack.extend(reversed(
+                self._scan_sorted(root, case_insensitive=False)))
+        except OSError:
+            return
+        while stack:
+            entry = stack.pop()
+            try:
+                if entry.is_dir(follow_symlinks=False):
+                    if entry.name in _SKIP_DIRS:
+                        continue
+                    stack.extend(reversed(self._scan_sorted(
+                        Path(entry.path), case_insensitive=False)))
+                elif entry.is_file():
+                    stat = entry.stat()
+                    yield (entry.path, entry.name, stat.st_mtime_ns,
+                           stat.st_size, stat.st_nlink,
+                           entry.is_symlink())
+            except OSError:
+                continue
+
+    def search_code(self, query: str, path: str = ".",
+                    glob: Optional[str] = None, regex: bool = False,
+                    max_results: int = 100) -> str:
+        if not isinstance(query, str) or not query:
+            raise SafetyError("search_code query is required")
+        if len(query) > 500:
+            raise SafetyError("search_code query too long")
+        if regex and re.search(r"\([^)]*[+*]\)\s*[+*]|\(\?:[^)]*[+*]\)\s*[+*]",
+                               query):
+            # Classic catastrophic-backtracking shape; stdlib re has
+            # no timeout, so refuse rather than hang the agent.
+            raise SafetyError(
+                "search_code regex rejected: nested quantifiers risk "
+                "catastrophic backtracking")
+        try:
+            max_results = max(1, min(int(max_results), 500))
+        except (TypeError, ValueError):
+            max_results = 100
+        root = self._confine(path)
+        try:
+            pattern = re.compile(query if regex else re.escape(query))
+        except re.error as exc:
+            raise SafetyError(f"invalid search regex: {exc}") from exc
+        # Literal fast path: C-speed substring scan of cached text, line
+        # numbers derived from match offsets.  Queries/text where line
+        # semantics differ (\n in query, \r line endings, empty query)
+        # fall back to the per-line regex loop below.
+        literal = not regex and bool(query) \
+            and not any(c in query for c in "\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029")
+        # Regex whole-text precheck: no match in the file => no match on
+        # any line.  Skipped for anchors/lookarounds (line-vs-text
+        # semantics differ there).
+        regex_precheck = regex and not any(
+            tok in query for tok in ("^", "$", r"\A", r"\Z", "(?=", "(?!",
+                                     "(?<", "(?m"))
+        regex_literal = _regex_required_literal(query) if regex else None
+        if root.is_file():
+            stat = root.stat()
+            files = iter([(str(root), root.name, stat.st_mtime_ns,
+                           stat.st_size, stat.st_nlink,
+                           root.is_symlink())])
+        elif root.is_dir():
+            files = self._walk_files(root)
+        else:
+            files = iter(())
+        hits: list[str] = []
+        scanned = 0
+        for file_path, name, mtime_ns, size, nlink, is_link in files:
+            scanned += 1
+            if scanned > 20_000:
+                hits.append("[... search stopped after 20000 files]")
+                break
+            if glob and not fnmatch.fnmatch(name, glob):
+                continue
+            if size > MAX_READ_BYTES or nlink > 1 \
+                    or is_secret_path(file_path):
+                continue
+            if is_link:  # from DirEntry: no extra syscall per file
+                # A symlink inside the workspace can point at a secret
+                # or outside file under an innocuous name; the walk
+                # followed it, so re-check the resolved target before
+                # reading (or serving cached contents).
+                resolved = Path(file_path).resolve()
+                if resolved != self.workspace and \
+                        self.workspace not in resolved.parents:
+                    continue
+                if is_secret_path(resolved):
+                    continue
+                file_path = str(resolved)
+            text, cached = _search_cache_get(file_path, mtime_ns, size)
+            if not cached:
+                try:
+                    with open(file_path, "rb") as fh:
+                        text = fh.read().decode("utf-8")
+                except (OSError, UnicodeDecodeError):
+                    text = None
+                _search_cache_put(file_path, mtime_ns, size, text)
+            if text is None:
+                continue
+            if literal:
+                pos = text.find(query)
+                if pos == -1:
+                    continue
+                if "\r" in text:  # exotic line endings: line loop below
+                    literal_file = False
+                else:
+                    literal_file = True
+            else:
+                literal_file = False
+            if literal_file:
+                rel = self._rel(Path(file_path))
+                while pos != -1:
+                    line_start = text.rfind("\n", 0, pos) + 1
+                    line_end = text.find("\n", pos)
+                    if line_end == -1:
+                        line_end = len(text)
+                    lineno = text.count("\n", 0, line_start) + 1
+                    hits.append(f"{rel}:{lineno}: "
+                                f"{text[line_start:line_end].strip()[:200]}")
+                    if len(hits) >= max_results:
+                        return "\n".join(hits) + "\n[... more results truncated]"
+                    pos = text.find(query, line_end + 1) \
+                        if line_end < len(text) else -1
+                continue
+            if regex_literal is not None and regex_literal not in text:
+                continue
+            if regex_precheck and not pattern.search(text):
+                continue
+            rel = self._rel(Path(file_path))
+            for lineno, line in enumerate(text.splitlines(), 1):
+                if pattern.search(line[:4000]):
+                    hits.append(f"{rel}:{lineno}: {line.strip()[:200]}")
+                    if len(hits) >= max_results:
+                        return "\n".join(hits) + "\n[... more results truncated]"
+        return "\n".join(hits) or "(no matches)"
+
+    # -- shell / git -------------------------------------------------------
+    @staticmethod
+    def _run_capped(argv, *, shell: bool, cwd, env, timeout: float,
+                    cap: int = MAX_SHELL_OUTPUT_BYTES):
+        """Run a process with bounded output and process-group kill.
+
+        subprocess.run(capture_output=True) buffers without limit (a
+        ``yes`` loop OOMs the harness) and its timeout kills only the
+        direct child, leaving grandchildren running.  Here output is
+        drained into capped buffers and timeout/overflow kills the
+        whole process group.  Returns (returncode, stdout, stderr,
+        timed_out, truncated).
+        """
+        proc = subprocess.Popen(
+            argv, shell=shell, cwd=cwd, env=env,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            start_new_session=True)
+        buffers = {"out": bytearray(), "err": bytearray()}
+        overflow = threading.Event()
+
+        def drain(stream, key):
+            try:
+                while True:
+                    chunk = stream.read(65_536)
+                    if not chunk:
+                        return
+                    room = cap - len(buffers[key])
+                    if room > 0:
+                        buffers[key] += chunk[:room]
+                    if len(chunk) > room:
+                        overflow.set()
+            except (OSError, ValueError):
+                return
+
+        threads = [threading.Thread(target=drain, args=(proc.stdout, "out"),
+                                     daemon=True),
+                   threading.Thread(target=drain, args=(proc.stderr, "err"),
+                                     daemon=True)]
+        for thread in threads:
+            thread.start()
+        timed_out = False
+        deadline = threading.Event()
+        timer = threading.Timer(timeout, deadline.set)
+        timer.daemon = True
+        timer.start()
+        try:
+            while proc.poll() is None:
+                if overflow.is_set():
+                    break
+                if deadline.is_set():
+                    timed_out = True
+                    break
+                deadline.wait(0.05)
+        finally:
+            timer.cancel()
+        if timed_out or overflow.is_set():
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except (OSError, AttributeError):
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+        for thread in threads:
+            thread.join(timeout=2)
+        return (proc.returncode,
+                buffers["out"].decode("utf-8", "replace"),
+                buffers["err"].decode("utf-8", "replace"),
+                timed_out, overflow.is_set())
+
+    def run_shell(self, command: str, timeout: float = 30) -> str:
+        assert_shell_allowed(command)
+        try:
+            timeout = float(timeout or 30)
+        except (TypeError, ValueError):
+            timeout = 30.0
+        if not math.isfinite(timeout):
+            timeout = 30.0
+        timeout = max(1.0, min(timeout, 300.0))
+        # OS confinement when available; raises SandboxUnavailable when
+        # sandbox=always cannot be honoured.  Env is scrubbed either way.
+        plan = plan_shell(command, self.workspace, mode=self.sandbox_mode,
+                          network=self.sandbox_network,
+                          whitelist=self.whitelist)
+        header = (f"[sandbox: {plan.info.level}, network "
+                  f"{'on' if plan.info.network else 'off'}]")
+        if plan.warning:
+            header += f"\n[WARNING: {plan.warning}]"
+        rc, stdout, stderr, timed_out, truncated = self._run_capped(
+            plan.argv or command, shell=plan.argv is None,
+            cwd=self.workspace, env=plan.env, timeout=timeout)
+        if timed_out:
+            return f"{header}\n[timed out after {timeout}s]\n{stdout}"
+        parts = [header, f"exit_code: {rc}"]
+        if stdout:
+            parts.append("stdout:\n" + stdout)
+        if stderr:
+            parts.append("stderr:\n" + stderr)
+        if truncated:
+            parts.append(f"[output truncated at "
+                         f"{MAX_SHELL_OUTPUT_BYTES} bytes; process killed]")
+        return "\n".join(parts)
+
+    def _git(self, args: list[str]) -> str:
+        # A hostile workspace repo must not turn git status/diff into
+        # code execution: neutralise fsmonitor/pager/external-diff
+        # config, scrub secret-shaped env vars, cap output.
+        env = {k: v for k, v in os.environ.items()
+               if not re.search(r"(API_KEY|TOKEN|SECRET|PASSWORD|"
+                                r"CREDENTIAL|PRIVATE_KEY|AUTH|COOKIE|"
+                                r"SESSION|BEARER)", k, re.I)
+               and v not in self.configured_secrets}
+        env["GIT_CONFIG_NOSYSTEM"] = "1"
+        env["GIT_TERMINAL_PROMPT"] = "0"
+        argv = ["git", "--no-pager",
+                "-c", "core.fsmonitor=", "-c", "core.pager=cat",
+                "-c", "diff.external=", "-c", "core.hooksPath=/dev/null",
+                *args]
+        try:
+            rc, stdout, stderr, timed_out, _trunc = self._run_capped(
+                argv, shell=False, cwd=self.workspace, env=env, timeout=30)
+        except FileNotFoundError:
+            return "git is not installed"
+        if timed_out:
+            return "git timed out"
+        if rc != 0:
+            return (stderr or stdout).strip() or f"git exited {rc}"
+        return stdout.strip() or "(clean)"
+
+    def git_status(self) -> str:
+        return self._git(["status", "--porcelain", "--branch"])
+
+    def git_diff(self, path: Optional[str] = None) -> str:
+        args = ["diff", "--no-ext-diff", "--no-textconv", "HEAD"]
+        if path:
+            target = self._confine(path)
+            check_secret_path(target, self.whitelist)
+            args += ["--", self._rel(target)]
+            return self._git(args)
+        # Unscoped diff would happily print a tracked .env's contents;
+        # diff only the changed files that are not secret-shaped.
+        names = self._git(["diff", "--name-only", "HEAD"])
+        if names in ("(clean)", "git is not installed", "git timed out") \
+                or names.startswith("fatal:"):
+            return names
+        visible = [n for n in names.splitlines()
+                   if n and not is_secret_path(n)]
+        hidden = len(names.splitlines()) - len(visible)
+        if not visible:
+            return "(only secret files changed; diff withheld)"
+        out = self._git([*args, "--", *visible])
+        if hidden:
+            out += f"\n[{hidden} secret file(s) withheld from diff]"
+        return out
+
+    # -- network / planning --------------------------------------------------
+    def web_fetch(self, url: str) -> str:
+        """Fetch an https URL as text, SSRF-hardened.
+
+        The model chooses this URL, so it must not reach loopback /
+        private / link-local (cloud metadata) addresses: the hostname
+        is resolved first, *every* resulting IP must be globally
+        routable, and the TLS connection is then pinned to a validated
+        IP (with SNI + certificate verification against the original
+        hostname) so a rebinding DNS answer cannot swap in a private
+        address between check and connect.  Redirects are refused.
+        """
+        if not self.allow_web_fetch:
+            raise SafetyError("web_fetch requires user approval")
+        # Lazy: urllib.request + providers (ssl etc.) are ~half the
+        # import cost of this module and only needed for this one tool.
+        import html
+        import http.client
+        import ssl
+        import urllib.error
+        import urllib.parse
+        import urllib.request
+
+        from .providers import ProviderError, _NoRedirect
+        url = validate_endpoint(url)
+        parsed = urllib.parse.urlparse(url)
+        if parsed.scheme != "https":
+            raise SafetyError("web_fetch requires an https URL")
+        host = parsed.hostname or ""
+        port = parsed.port or 443
+        try:
+            infos = socket.getaddrinfo(host, port, proto=socket.IPPROTO_TCP)
+        except OSError as exc:
+            raise SafetyError(f"web_fetch DNS failed for {host}: {exc}") \
+                from exc
+        addresses = []
+        for info in infos:
+            ip = ipaddress.ip_address(info[4][0])
+            if not ip.is_global:
+                raise SafetyError(
+                    f"web_fetch blocked: {host} resolves to non-public "
+                    f"address {ip}")
+            addresses.append(info[4])
+        if not addresses:
+            raise SafetyError(f"web_fetch DNS returned no addresses for {host}")
+
+        pinned = addresses[0]
+        context = ssl.create_default_context()
+
+        class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+            def connect(self):  # connect to the validated IP only
+                raw = socket.create_connection(pinned, self.timeout)
+                self.sock = context.wrap_socket(raw, server_hostname=host)
+
+        class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
+            def https_open(self, req):
+                return self.do_open(_PinnedHTTPSConnection, req,
+                                    context=context)
+
+        req = urllib.request.Request(url, headers={"User-Agent": "Aegis/0.1"})
+        opener = urllib.request.build_opener(_NoRedirect(),
+                                             _PinnedHTTPSHandler())
+        try:
+            with opener.open(req, timeout=20) as resp:
+                ctype = (resp.headers.get_content_type()
+                         if resp.headers else "")
+                if ctype and not (ctype.startswith("text/")
+                                  or ctype in ("application/json",
+                                               "application/xml",
+                                               "application/xhtml+xml")):
+                    raise SafetyError(
+                        f"web_fetch refused content type {ctype}")
+                raw = resp.read(256_001)
+                if len(raw) > 256_000:
+                    raw = raw[:256_000]
+                raw = raw.decode("utf-8", "replace")
+        except SafetyError:
+            raise
+        except ProviderError as exc:  # redirect attempt
+            raise SafetyError(f"web_fetch blocked: {exc}") from exc
+        except (urllib.error.URLError, OSError, ValueError) as exc:
+            raise SafetyError(f"web_fetch failed: {exc}") from exc
+        text = re.sub(r"(?is)<(script|style).*?>.*?</\1>", " ", raw)
+        text = re.sub(r"(?s)<[^>]+>", " ", text)
+        return re.sub(r"\s+", " ", html.unescape(text)).strip()
+
+    def todo_write(self, todos: list) -> str:
+        if not isinstance(todos, list):
+            raise SafetyError("todo_write todos must be a list")
+        cleaned = []
+        for item in todos[:100]:
+            if isinstance(item, str):
+                item = {"text": item, "status": "pending"}
+            if not isinstance(item, dict):
+                continue
+            status = item.get("status") or "pending"
+            if status not in ("pending", "in_progress", "done"):
+                status = "pending"
+            cleaned.append({"text": str(item.get("text") or "")[:500],
+                            "status": status})
+        self.todos = cleaned
+        return json.dumps(cleaned, indent=2)

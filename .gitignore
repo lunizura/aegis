@@ -1,0 +1,22 @@
+# Secrets / local state — never commit
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+credentials*
+config.json
+.aegis/
+sessions/
+audit.jsonl
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+dist/
+build/
+*.egg-info/
+.pytest_cache/

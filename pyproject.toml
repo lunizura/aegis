@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "aegis"
+version = "0.2.0"
+description = "Local agent harness for OpenAI-compatible API endpoints"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+aegis = "aegis.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["aegis*"]

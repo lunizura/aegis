@@ -1,0 +1,2831 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Aegis — Local Agent Harness</title>
+<meta name="description" content="Aegis: a local-first agent harness. Your key never leaves this machine except to your chosen endpoint.">
+<style>
+/* ============================================================
+   Aegis — Antigravity-like local agent harness (single file)
+   Dark IDE theme · vanilla CSS · no external assets / fonts
+   ============================================================ */
+:root{
+  --bg:#0b0e14; --bg2:#0d1117; --panel:#10151f; --panel2:#131a26;
+  --panel3:#171f2e; --inset:#0a0d13; --hover:#1a2334; --active:#1e2a42;
+  --border:#212b3d; --border2:#2a3750; --text:#e6edf3; --text2:#aebacd;
+  --muted:#7d8aa0; --faint:#55637a;
+  --accent:#7c6cff; --accent2:#4f8cff; --accent3:#22d3ee;
+  --grad:linear-gradient(135deg,#7c6cff 0%,#4f8cff 55%,#22d3ee 100%);
+  --green:#3fb950; --green-bg:rgba(63,185,80,.13);
+  --amber:#d29922; --amber-bg:rgba(210,153,34,.14);
+  --red:#f85149;   --red-bg:rgba(248,81,73,.13);
+  --blue:#58a6ff;  --blue-bg:rgba(88,166,255,.13);
+  --violet:#bc8cff;--violet-bg:rgba(188,140,255,.13);
+  --radius:10px; --radius-s:7px;
+  --mono:ui-monospace,"JetBrains Mono","SF Mono",SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;
+  --sans:-apple-system,BlinkMacSystemFont,"Segoe UI",Inter,Roboto,"Helvetica Neue",Arial,sans-serif;
+  --shadow:0 12px 40px rgba(0,0,0,.55),0 2px 10px rgba(0,0,0,.4);
+}
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{height:100%}
+body{
+  font-family:var(--sans);background:var(--bg);color:var(--text);
+  font-size:13.5px;line-height:1.5;display:flex;flex-direction:column;
+  overflow:hidden;-webkit-font-smoothing:antialiased;
+}
+::selection{background:rgba(124,108,255,.45)}
+button{font-family:inherit;cursor:pointer}
+input,select,textarea{font-family:inherit;color:var(--text)}
+a{color:var(--blue)}
+:focus-visible{outline:2px solid var(--accent2);outline-offset:1px;border-radius:4px}
+
+/* ---------- scrollbars ---------- */
+*::-webkit-scrollbar{width:10px;height:10px}
+*::-webkit-scrollbar-track{background:transparent}
+*::-webkit-scrollbar-thumb{background:#26324a;border-radius:6px;border:2px solid var(--bg)}
+*::-webkit-scrollbar-thumb:hover{background:#34456a}
+*{scrollbar-width:thin;scrollbar-color:#26324a transparent}
+
+/* ============================================================ top bar */
+.topbar{
+  height:50px;flex:0 0 50px;display:flex;align-items:center;gap:14px;
+  padding:0 14px;background:linear-gradient(180deg,#121927,#0e131e);
+  border-bottom:1px solid var(--border);z-index:30;position:relative;
+}
+.logo{display:flex;align-items:center;gap:10px;min-width:0}
+.logo-mark{
+  width:30px;height:30px;border-radius:9px;background:var(--grad);flex:0 0 30px;
+  display:grid;place-items:center;box-shadow:0 4px 16px rgba(99,102,241,.45);
+}
+.logo-mark svg{width:17px;height:17px}
+.logo-name{font-size:16px;font-weight:700;letter-spacing:.2px}
+.logo-name .grad{background:var(--grad);-webkit-background-clip:text;background-clip:text;color:transparent}
+.logo-sub{font-size:10.5px;color:var(--muted);letter-spacing:.14em;text-transform:uppercase;margin-top:-3px}
+.topbar-spacer{flex:1}
+.icon-btn{
+  width:32px;height:32px;border-radius:8px;border:1px solid transparent;background:transparent;
+  color:var(--text2);display:grid;place-items:center;font-size:15px;transition:.15s;
+}
+.icon-btn:hover{background:var(--hover);color:var(--text);border-color:var(--border)}
+.icon-btn.on{background:var(--active);color:var(--text);border-color:var(--border2)}
+
+/* safety / endpoint badge (persistent) */
+.endpoint-badge{
+  display:flex;align-items:center;gap:8px;padding:5px 11px 5px 8px;border-radius:999px;
+  border:1px solid var(--border2);background:var(--panel2);font-size:12px;max-width:46vw;
+}
+.endpoint-badge .lock{
+  display:inline-flex;align-items:center;gap:4px;font-family:var(--mono);font-size:10.5px;
+  font-weight:700;letter-spacing:.06em;padding:2px 7px;border-radius:999px;
+  background:var(--green-bg);color:var(--green);border:1px solid rgba(63,185,80,.4);
+}
+.endpoint-badge.insecure{border-color:rgba(248,81,73,.55);background:var(--red-bg)}
+.endpoint-badge.insecure .lock{background:var(--red-bg);color:var(--red);border-color:rgba(248,81,73,.5)}
+.endpoint-badge.local .lock{background:var(--blue-bg);color:var(--blue);border-color:rgba(88,166,255,.4)}
+.endpoint-host{font-family:var(--mono);font-size:12px;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.endpoint-note{color:var(--muted);font-size:11.5px;white-space:nowrap}
+@media(max-width:1180px){.endpoint-note{display:none}}
+.sandbox-badge{font-family:var(--mono);font-size:11px;font-weight:700;letter-spacing:.04em;
+  padding:5px 10px;border-radius:999px;border:1px solid rgba(63,185,80,.4);
+  background:var(--green-bg);color:var(--green);white-space:nowrap}
+.sandbox-badge.none{border-color:rgba(248,81,73,.55);background:var(--red-bg);color:var(--red)}
+@media(max-width:1180px){.sandbox-badge{display:none}}
+
+/* offline / demo banner */
+.banner{
+  display:none;align-items:center;gap:10px;padding:7px 14px;font-size:12.5px;
+  background:linear-gradient(90deg,rgba(210,153,34,.18),rgba(210,153,34,.06));
+  border-bottom:1px solid rgba(210,153,34,.45);color:#f0d48a;z-index:29;
+}
+.banner.show{display:flex}
+.banner b{color:#ffd97a}
+.banner .spacer{flex:1}
+.banner button{
+  background:rgba(210,153,34,.16);border:1px solid rgba(210,153,34,.55);color:#ffd97a;
+  padding:3px 11px;border-radius:999px;font-size:12px;font-weight:600;transition:.15s;
+}
+.banner button:hover{background:rgba(210,153,34,.3)}
+
+/* ============================================================ layout */
+.layout{flex:1;display:grid;grid-template-columns:284px minmax(420px,1fr) 440px;min-height:0}
+.layout.no-right{grid-template-columns:284px minmax(420px,1fr)}
+.layout.no-right .right{display:none}
+.layout.no-left{grid-template-columns:minmax(420px,1fr) 440px}
+.layout.no-left .left{display:none}
+.layout.no-left.no-right{grid-template-columns:minmax(420px,1fr)}
+@media(max-width:1100px){.layout{grid-template-columns:240px minmax(360px,1fr) 360px}}
+@media(max-width:860px){
+  .layout{grid-template-columns:minmax(0,1fr)}
+  .left,.right{position:fixed;top:50px;bottom:0;width:300px;z-index:40;box-shadow:var(--shadow)}
+  .left{left:0}.right{right:0;width:min(92vw,440px)}
+  .layout.no-left .left,.layout.no-right .right{display:none}
+}
+
+/* ============================================================ left sidebar */
+.left{
+  background:var(--panel);border-right:1px solid var(--border);
+  display:flex;flex-direction:column;min-height:0;overflow-y:auto;overflow-x:hidden;
+}
+.side-section{padding:14px 14px 6px}
+.side-title{
+  display:flex;align-items:center;gap:7px;font-size:11px;font-weight:700;
+  letter-spacing:.13em;text-transform:uppercase;color:var(--muted);margin-bottom:10px;
+}
+.side-title .count{
+  background:var(--panel3);border:1px solid var(--border);color:var(--text2);
+  border-radius:999px;padding:0 7px;font-size:10.5px;letter-spacing:0;
+}
+.side-title .spacer{flex:1}
+.btn{
+  display:inline-flex;align-items:center;justify-content:center;gap:7px;
+  border:1px solid var(--border2);background:var(--panel3);color:var(--text);
+  padding:7px 13px;border-radius:8px;font-size:13px;font-weight:600;transition:.15s;
+}
+.btn:hover{background:var(--hover);border-color:#3a4c70}
+.btn:active{transform:translateY(1px)}
+.btn.primary{background:var(--grad);border-color:transparent;color:#fff;box-shadow:0 4px 18px rgba(99,102,241,.4)}
+.btn.primary:hover{filter:brightness(1.12)}
+.btn.danger{background:var(--red-bg);border-color:rgba(248,81,73,.5);color:#ff9d97}
+.btn.danger:hover{background:rgba(248,81,73,.22)}
+.btn.ghost{background:transparent;border-color:transparent;color:var(--text2)}
+.btn.ghost:hover{background:var(--hover);color:var(--text)}
+.btn.small{padding:4px 10px;font-size:12px;border-radius:7px}
+.btn.block{width:100%}
+.btn:disabled{opacity:.45;cursor:not-allowed;transform:none}
+kbd{
+  font-family:var(--mono);font-size:10px;background:rgba(255,255,255,.14);
+  border:1px solid rgba(255,255,255,.22);border-bottom-width:2px;border-radius:4px;padding:0 4px;
+}
+.btn:not(.primary) kbd{background:var(--inset);border-color:var(--border2);color:var(--muted)}
+.field{margin-bottom:11px}
+.field label{display:block;font-size:11.5px;font-weight:600;color:var(--text2);margin-bottom:5px}
+.field .hint{font-size:11px;color:var(--faint);margin-top:4px}
+.input,select.input,textarea.input{
+  width:100%;background:var(--inset);border:1px solid var(--border);border-radius:8px;
+  padding:7px 10px;font-size:13px;transition:border-color .15s,box-shadow .15s;
+}
+.input:focus{outline:none;border-color:var(--accent2);box-shadow:0 0 0 3px rgba(79,140,255,.18)}
+.input::placeholder{color:var(--faint)}
+.input.mono{font-family:var(--mono);font-size:12px}
+select.input{appearance:none;background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6'%3E%3Cpath d='M1 1l4 4 4-4' stroke='%237d8aa0' stroke-width='1.6' fill='none' stroke-linecap='round'/%3E%3C/svg%3E");background-repeat:no-repeat;background-position:right 10px center;padding-right:28px}
+
+/* mode selector */
+.mode-grid{display:grid;grid-template-columns:1fr 1fr;gap:6px}
+.mode-opt{
+  text-align:left;background:var(--inset);border:1px solid var(--border);border-radius:9px;
+  padding:8px 9px;color:var(--text2);transition:.15s;
+}
+.mode-opt:hover{border-color:var(--border2);background:var(--panel2)}
+.mode-opt .m-name{font-size:12.5px;font-weight:700;color:var(--text);display:flex;gap:5px;align-items:center}
+.mode-opt .m-desc{font-size:10.5px;color:var(--muted);line-height:1.35;margin-top:2px}
+.mode-opt.selected{border-color:var(--accent);background:rgba(124,108,255,.13);box-shadow:0 0 0 1px var(--accent) inset}
+.mode-opt.selected .m-name{color:#c9c2ff}
+.mode-opt.danger-mode.selected{border-color:var(--amber);background:var(--amber-bg);box-shadow:0 0 0 1px var(--amber) inset}
+.mode-opt.danger-mode.selected .m-name{color:#ffd97a}
+
+/* task list (Agent Manager) */
+.task-list{display:flex;flex-direction:column;gap:5px;padding:0 10px 10px}
+.task-item{
+  display:flex;gap:9px;padding:9px 10px;border-radius:10px;border:1px solid transparent;
+  cursor:pointer;transition:.14s;align-items:flex-start;text-align:left;width:100%;
+  background:transparent;color:var(--text);
+}
+.task-item:hover{background:var(--hover)}
+.task-item.active{background:var(--active);border-color:var(--border2)}
+.task-main{flex:1;min-width:0}
+.task-title{font-size:13px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.task-meta{font-size:11px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:1px;font-family:var(--mono)}
+.task-time{font-size:10.5px;color:var(--faint);flex:0 0 auto;padding-top:2px}
+.dot{width:9px;height:9px;border-radius:50%;flex:0 0 9px;margin-top:5px;position:relative}
+.dot.planning{background:var(--violet)}
+.dot.working{background:var(--blue)}
+.dot.waiting{background:var(--amber)}
+.dot.done{background:var(--green)}
+.dot.error{background:var(--red)}
+.dot.idle{background:var(--faint)}
+.dot.working::after,.dot.planning::after,.dot.waiting::after{
+  content:"";position:absolute;inset:-4px;border-radius:50%;border:1.5px solid currentColor;opacity:.0;
+  animation:pulse-ring 1.8s ease-out infinite;
+}
+.dot.working{color:var(--blue)}.dot.planning{color:var(--violet)}.dot.waiting{color:var(--amber)}
+@keyframes pulse-ring{0%{transform:scale(.55);opacity:.75}80%,100%{transform:scale(1.25);opacity:0}}
+.status-chip{
+  display:inline-flex;align-items:center;gap:5px;font-size:10.5px;font-weight:700;
+  letter-spacing:.05em;text-transform:uppercase;padding:2px 8px;border-radius:999px;border:1px solid;
+}
+.status-chip.planning{color:var(--violet);background:var(--violet-bg);border-color:rgba(188,140,255,.4)}
+.status-chip.working{color:var(--blue);background:var(--blue-bg);border-color:rgba(88,166,255,.4)}
+.status-chip.waiting{color:#ffd97a;background:var(--amber-bg);border-color:rgba(210,153,34,.45)}
+.status-chip.done{color:var(--green);background:var(--green-bg);border-color:rgba(63,185,80,.4)}
+.status-chip.error{color:#ff9d97;background:var(--red-bg);border-color:rgba(248,81,73,.45)}
+.status-chip.idle{color:var(--muted);background:var(--panel3);border-color:var(--border)}
+.empty-note{color:var(--faint);font-size:12px;text-align:center;padding:16px 10px;border:1px dashed var(--border);border-radius:10px;margin:0 4px}
+
+/* spend meter */
+.spend{margin:auto 12px 14px;background:var(--panel2);border:1px solid var(--border);border-radius:12px;padding:12px 13px}
+.spend-head{display:flex;align-items:baseline;gap:6px}
+.spend-cost{font-size:20px;font-weight:800;letter-spacing:-.02em}
+.spend-cap{color:var(--muted);font-size:12px}
+.spend-sub{font-size:11.5px;color:var(--muted);font-family:var(--mono);margin:1px 0 9px}
+.meter{height:8px;border-radius:99px;background:var(--inset);border:1px solid var(--border);overflow:hidden}
+.meter-fill{height:100%;border-radius:99px;background:var(--grad);transition:width .6s cubic-bezier(.2,.8,.2,1);min-width:2px}
+.meter-fill.warn{background:linear-gradient(90deg,#d29922,#f0b429)}
+.meter-fill.over{background:linear-gradient(90deg,#f85149,#ff7b72)}
+.spend-foot{display:flex;justify-content:space-between;font-size:10.5px;color:var(--faint);margin-top:6px;font-family:var(--mono)}
+.spend-warn{display:none;margin-top:8px;font-size:11.5px;color:#ffd97a;background:var(--amber-bg);border:1px solid rgba(210,153,34,.4);padding:6px 9px;border-radius:8px}
+.spend-warn.show{display:block}
+.spend-warn.over{color:#ff9d97;background:var(--red-bg);border-color:rgba(248,81,73,.45)}
+
+/* ============================================================ center */
+.center{display:flex;flex-direction:column;min-height:0;min-width:0;background:var(--bg2)}
+.chat-head{
+  flex:0 0 auto;display:flex;align-items:center;gap:11px;padding:11px 18px;
+  border-bottom:1px solid var(--border);background:rgba(16,21,31,.72);
+}
+.chat-head-main{flex:1;min-width:0}
+.chat-title{font-size:15px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.chat-sub{font-size:11.5px;color:var(--muted);font-family:var(--mono);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+
+/* steps timeline */
+.timeline{
+  flex:0 0 auto;display:flex;align-items:center;gap:0;padding:9px 18px;overflow-x:auto;
+  border-bottom:1px solid var(--border);background:var(--panel);scrollbar-width:none;
+}
+.timeline::-webkit-scrollbar{display:none}
+.timeline:empty{display:none}
+.step{display:flex;align-items:center;gap:7px;flex:0 0 auto}
+.step-dot{
+  width:20px;height:20px;border-radius:50%;display:grid;place-items:center;font-size:10px;font-weight:800;
+  border:1.5px solid var(--border2);color:var(--faint);background:var(--inset);flex:0 0 20px;
+}
+.step.done .step-dot{background:var(--green-bg);border-color:var(--green);color:var(--green)}
+.step.current .step-dot{border-color:var(--accent2);color:var(--blue);box-shadow:0 0 0 3px rgba(79,140,255,.18);animation:step-pulse 1.6s infinite}
+.step.failed .step-dot{background:var(--red-bg);border-color:var(--red);color:var(--red)}
+@keyframes step-pulse{50%{box-shadow:0 0 0 6px rgba(79,140,255,.05)}}
+.step-label{font-size:11.5px;color:var(--muted);white-space:nowrap;max-width:170px;overflow:hidden;text-overflow:ellipsis}
+.step.current .step-label{color:var(--text);font-weight:600}
+.step.done .step-label{color:var(--text2)}
+.step-link{flex:0 0 26px;height:1.5px;background:var(--border2);margin:0 8px;border-radius:2px}
+.step-link.done{background:var(--green)}
+
+/* chat stream */
+.stream{flex:1;overflow-y:auto;padding:20px 22px 14px;scroll-behavior:smooth}
+.stream-inner{max-width:860px;margin:0 auto;display:flex;flex-direction:column;gap:15px}
+.msg{display:flex;gap:11px;animation:rise .28s ease both}
+@keyframes rise{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
+.avatar{
+  width:29px;height:29px;border-radius:9px;flex:0 0 29px;display:grid;place-items:center;
+  font-size:13px;font-weight:800;border:1px solid var(--border2);
+}
+.avatar.user{background:linear-gradient(135deg,#334155,#1e293b);color:#cbd5e1}
+.avatar.agent{background:var(--grad);color:#fff;border-color:transparent;box-shadow:0 3px 12px rgba(99,102,241,.4)}
+.msg-body{flex:1;min-width:0;padding-top:2px}
+.msg-who{font-size:11px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:var(--muted);margin-bottom:3px;display:flex;gap:8px;align-items:center}
+.msg-who .when{font-weight:400;text-transform:none;letter-spacing:0;color:var(--faint);font-family:var(--mono);font-size:10.5px}
+.msg-text{font-size:14px;line-height:1.65;color:var(--text);white-space:pre-wrap;word-break:break-word}
+.msg-text code,.inline-code{
+  font-family:var(--mono);font-size:12px;background:var(--panel3);border:1px solid var(--border);
+  padding:1px 5px;border-radius:5px;color:#a5d6ff;
+}
+.msg.user .msg-text{
+  background:var(--panel3);border:1px solid var(--border);border-radius:4px 13px 13px 13px;
+  padding:10px 14px;display:inline-block;max-width:100%;
+}
+.cursor-blink{display:inline-block;width:8px;height:15px;background:var(--accent3);vertical-align:-2px;margin-left:2px;border-radius:2px;animation:blink 1s steps(1) infinite}
+@keyframes blink{50%{opacity:0}}
+.thinking{display:flex;gap:5px;padding:6px 0}
+.thinking span{width:7px;height:7px;border-radius:50%;background:var(--accent2);animation:think 1.2s infinite}
+.thinking span:nth-child(2){animation-delay:.18s;background:var(--accent)}
+.thinking span:nth-child(3){animation-delay:.36s;background:var(--accent3)}
+@keyframes think{0%,60%,100%{transform:translateY(0);opacity:.45}30%{transform:translateY(-5px);opacity:1}}
+
+/* generic card */
+.card{
+  margin-left:40px;background:var(--panel);border:1px solid var(--border);
+  border-radius:12px;overflow:hidden;animation:rise .28s ease both;
+}
+.card-head{
+  display:flex;align-items:center;gap:9px;padding:9px 13px;cursor:pointer;user-select:none;
+  background:var(--panel2);border-bottom:1px solid transparent;transition:background .14s;width:100%;
+  text-align:left;color:var(--text);font-size:13px;
+}
+.card-head:hover{background:var(--hover)}
+.card.open .card-head{border-bottom-color:var(--border)}
+.card-icon{width:24px;height:24px;border-radius:7px;display:grid;place-items:center;font-size:12px;flex:0 0 24px;border:1px solid var(--border2);background:var(--inset)}
+.card-title{font-weight:700;font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.card-sub{font-family:var(--mono);font-size:11px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;flex:1;min-width:0}
+.card-chevron{color:var(--faint);transition:transform .2s;flex:0 0 auto;font-size:11px}
+.card.open .card-chevron{transform:rotate(90deg)}
+.card-body{display:none;padding:12px 13px}
+.card.open .card-body{display:block}
+.card-body .lbl{font-size:10.5px;font-weight:700;letter-spacing:.1em;text-transform:uppercase;color:var(--faint);margin:8px 0 5px}
+.card-body .lbl:first-child{margin-top:0}
+pre.code{
+  font-family:var(--mono);font-size:12px;line-height:1.6;background:var(--inset);
+  border:1px solid var(--border);border-radius:9px;padding:11px 13px;overflow:auto;
+  white-space:pre;max-height:380px;color:#c9d6e8;
+}
+pre.code.wrap{white-space:pre-wrap;word-break:break-word}
+.tool-status{font-size:10.5px;font-weight:700;padding:2px 8px;border-radius:999px;border:1px solid;flex:0 0 auto}
+.tool-status.running{color:var(--blue);background:var(--blue-bg);border-color:rgba(88,166,255,.4)}
+.tool-status.ok{color:var(--green);background:var(--green-bg);border-color:rgba(63,185,80,.4)}
+.tool-status.fail{color:#ff9d97;background:var(--red-bg);border-color:rgba(248,81,73,.45)}
+.spin{width:12px;height:12px;border:2px solid rgba(88,166,255,.3);border-top-color:var(--blue);border-radius:50%;animation:rot .7s linear infinite;flex:0 0 12px}
+@keyframes rot{to{transform:rotate(360deg)}}
+
+/* plan card */
+.card.plan{border-color:rgba(188,140,255,.4)}
+.card.plan .card-head{background:linear-gradient(90deg,rgba(124,108,255,.16),rgba(79,140,255,.07))}
+.plan-progress{height:6px;border-radius:99px;background:var(--inset);border:1px solid var(--border);overflow:hidden;margin-bottom:11px}
+.plan-progress>div{height:100%;background:var(--grad);border-radius:99px;transition:width .5s}
+.check-item{display:flex;gap:10px;padding:6px 4px;border-radius:7px;align-items:flex-start}
+.check-item:hover{background:var(--panel2)}
+.check-box{
+  width:18px;height:18px;border-radius:5px;border:1.5px solid var(--border2);flex:0 0 18px;
+  display:grid;place-items:center;font-size:11px;color:#fff;margin-top:1px;background:var(--inset);
+}
+.check-item.done .check-box{background:var(--green);border-color:var(--green)}
+.check-item.current .check-box{border-color:var(--accent2);box-shadow:0 0 0 3px rgba(79,140,255,.16)}
+.check-item.current .check-box::after{content:"";width:8px;height:8px;border-radius:2px;background:var(--accent2);animation:blink 1.2s infinite}
+.check-text{font-size:13.5px;flex:1}
+.check-item.done .check-text{color:var(--muted);text-decoration:line-through;text-decoration-color:rgba(125,138,160,.6)}
+.check-item.current .check-text{font-weight:600}
+.check-note{font-size:11px;color:var(--faint);font-family:var(--mono)}
+
+/* approval card */
+.card.approval{border-color:rgba(210,153,34,.6);box-shadow:0 0 0 1px rgba(210,153,34,.25),0 8px 28px rgba(0,0,0,.35)}
+.card.approval .card-head{background:linear-gradient(90deg,rgba(210,153,34,.2),rgba(210,153,34,.05));cursor:default}
+.card.approval .card-body{display:block}
+.card.approval.resolved{border-color:var(--border);box-shadow:none;opacity:.82}
+.card.approval.resolved .card-head{background:var(--panel2)}
+.approval-actions{display:flex;gap:9px;margin-top:12px;flex-wrap:wrap;align-items:center}
+.approval-actions .spacer{flex:1}
+.approval-note{font-size:11.5px;color:var(--muted)}
+.btn.approve{background:linear-gradient(135deg,#238636,#2ea043);border-color:rgba(63,185,80,.6);color:#fff;padding:8px 20px}
+.btn.approve:hover{filter:brightness(1.14)}
+.btn.reject{padding:8px 20px}
+.risk-tag{font-size:10.5px;font-weight:800;letter-spacing:.06em;padding:2px 8px;border-radius:999px;border:1px solid}
+.risk-tag.write{color:#ffd97a;background:var(--amber-bg);border-color:rgba(210,153,34,.5)}
+.risk-tag.shell{color:#ff9d97;background:var(--red-bg);border-color:rgba(248,81,73,.5)}
+.risk-tag.read{color:var(--green);background:var(--green-bg);border-color:rgba(63,185,80,.45)}
+
+/* error / done / usage strips */
+.strip{
+  margin-left:40px;display:flex;gap:9px;align-items:center;padding:9px 13px;border-radius:10px;
+  font-size:12.5px;border:1px solid;animation:rise .28s ease both;
+}
+.strip.error{background:var(--red-bg);border-color:rgba(248,81,73,.5);color:#ffb4ae}
+.strip.done{background:var(--green-bg);border-color:rgba(63,185,80,.4);color:#8ee6a0}
+.strip.usage{background:var(--panel);border-color:var(--border);color:var(--muted);font-family:var(--mono);font-size:11.5px}
+.strip b{color:var(--text)}
+.welcome{max-width:640px;margin:7vh auto 0;text-align:center;padding:0 16px}
+.welcome .logo-mark{width:58px;height:58px;border-radius:17px;margin:0 auto 16px}
+.welcome .logo-mark svg{width:32px;height:32px}
+.welcome h1{font-size:27px;letter-spacing:-.02em}
+.welcome h1 .grad{background:var(--grad);-webkit-background-clip:text;background-clip:text;color:transparent}
+.welcome p{color:var(--muted);margin:9px 0 20px;font-size:14px}
+.suggest-grid{display:grid;grid-template-columns:1fr 1fr;gap:9px;text-align:left}
+.suggest{
+  background:var(--panel);border:1px solid var(--border);border-radius:11px;padding:12px 14px;
+  color:var(--text2);font-size:13px;transition:.15s;text-align:left;
+}
+.suggest:hover{border-color:var(--accent);background:var(--panel2);color:var(--text)}
+.suggest b{display:block;color:var(--text);font-size:13.5px;margin-bottom:2px}
+
+/* composer */
+.composer-wrap{flex:0 0 auto;padding:12px 22px 16px;background:linear-gradient(180deg,transparent,var(--bg2) 26%)}
+.composer{max-width:860px;margin:0 auto;background:var(--panel2);border:1px solid var(--border2);border-radius:15px;transition:border-color .15s,box-shadow .15s;overflow:hidden}
+.composer:focus-within{border-color:var(--accent);box-shadow:0 0 0 3px rgba(124,108,255,.18),0 10px 34px rgba(0,0,0,.4)}
+.composer textarea{
+  width:100%;background:transparent;border:0;resize:none;padding:13px 15px 6px;
+  font-size:14px;line-height:1.55;max-height:190px;min-height:52px;
+}
+.composer textarea:focus{outline:none}
+.composer textarea::placeholder{color:var(--faint)}
+.composer-bar{display:flex;align-items:center;gap:8px;padding:7px 10px 10px}
+.composer-bar .ctx{font-size:11px;color:var(--faint);font-family:var(--mono);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.composer-bar .spacer{flex:1}
+.send-btn{
+  width:36px;height:36px;border-radius:11px;border:0;background:var(--grad);color:#fff;
+  display:grid;place-items:center;font-size:16px;box-shadow:0 4px 16px rgba(99,102,241,.45);transition:.15s;flex:0 0 36px;
+}
+.send-btn:hover{filter:brightness(1.14)}
+.send-btn:disabled{opacity:.4;cursor:not-allowed;box-shadow:none}
+.composer-hints{max-width:860px;margin:7px auto 0;display:flex;gap:14px;justify-content:center;font-size:11px;color:var(--faint);flex-wrap:wrap}
+</style>
+<style>
+/* ============================================================ right panel */
+.right{background:var(--panel);border-left:1px solid var(--border);display:flex;flex-direction:column;min-height:0;min-width:0}
+.tabs{display:flex;gap:2px;padding:8px 10px 0;border-bottom:1px solid var(--border);flex:0 0 auto;overflow-x:auto;scrollbar-width:none}
+.tabs::-webkit-scrollbar{display:none}
+.tab{
+  padding:7px 12px;border:1px solid transparent;border-bottom:0;border-radius:9px 9px 0 0;
+  background:transparent;color:var(--muted);font-size:12.5px;font-weight:600;white-space:nowrap;
+  display:inline-flex;gap:6px;align-items:center;transition:.14s;position:relative;top:1px;
+}
+.tab:hover{color:var(--text);background:var(--panel2)}
+.tab.active{color:var(--text);background:var(--panel2);border-color:var(--border)}
+.tab.active::after{content:"";position:absolute;left:10px;right:10px;bottom:-1px;height:2px;border-radius:2px;background:var(--grad)}
+.tab .badge{background:var(--amber);color:#1a1205;font-size:10px;font-weight:800;border-radius:999px;padding:0 6px}
+.tab-pane{display:none;flex:1;min-height:0;flex-direction:column}
+.tab-pane.active{display:flex}
+.pane-head{
+  flex:0 0 auto;display:flex;align-items:center;gap:8px;padding:9px 13px;
+  border-bottom:1px solid var(--border);background:var(--panel2);font-size:12px;
+}
+.pane-head .title{font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;flex:1;min-width:0}
+.pane-head .mono{font-family:var(--mono);font-size:11px;color:var(--muted)}
+.pane-scroll{flex:1;overflow:auto;min-height:0}
+
+/* editor: tree + viewer */
+.editor-split{flex:1;display:grid;grid-template-rows:minmax(120px,38%) 1fr;min-height:0}
+.tree{overflow:auto;padding:7px 6px;border-bottom:1px solid var(--border);background:var(--bg2)}
+.tree-item{
+  display:flex;align-items:center;gap:6px;width:100%;text-align:left;background:transparent;
+  border:0;color:var(--text2);font-size:12.5px;padding:3.5px 8px;border-radius:6px;
+  font-family:var(--mono);white-space:nowrap;transition:background .12s;
+}
+.tree-item:hover{background:var(--hover);color:var(--text)}
+.tree-item.selected{background:var(--active);color:#fff}
+.tree-item .chev{width:12px;flex:0 0 12px;color:var(--faint);font-size:9px;transition:transform .15s}
+.tree-item .chev.open{transform:rotate(90deg)}
+.tree-item .ficon{flex:0 0 auto;font-size:12px}
+.tree-children{margin-left:15px;border-left:1px solid var(--border);padding-left:3px}
+.tree-children.closed{display:none}
+.tree-item .dirty{width:7px;height:7px;border-radius:50%;background:var(--amber);margin-left:auto;flex:0 0 7px}
+.tree-item .added{color:var(--green);font-size:10px;margin-left:auto;font-weight:700}
+.file-view{display:flex;flex-direction:column;min-height:0;background:var(--inset)}
+.file-tabs{display:flex;gap:2px;padding:6px 8px 0;overflow-x:auto;scrollbar-width:none;flex:0 0 auto}
+.file-tabs::-webkit-scrollbar{display:none}
+.file-tab{
+  display:inline-flex;gap:7px;align-items:center;padding:5px 11px;border-radius:8px 8px 0 0;
+  background:transparent;border:1px solid transparent;border-bottom:0;color:var(--muted);
+  font-family:var(--mono);font-size:11.5px;white-space:nowrap;
+}
+.file-tab.active{background:var(--bg2);color:var(--text);border-color:var(--border)}
+.code-view{flex:1;overflow:auto;background:var(--bg2);border-top:1px solid var(--border)}
+.code-table{border-collapse:collapse;width:100%;font-family:var(--mono);font-size:12px;line-height:1.62}
+.code-table td{padding:0;vertical-align:top}
+.code-table .ln{
+  width:1%;min-width:44px;text-align:right;padding:0 12px 0 8px;color:var(--faint);
+  user-select:none;border-right:1px solid var(--border);background:rgba(255,255,255,.014);
+}
+.code-table .src{padding:0 16px 0 13px;white-space:pre;color:#c9d6e8}
+.code-table tr:hover .src{background:rgba(88,166,255,.045)}
+/* syntax tokens */
+.tok-kw{color:#ff7b72}.tok-str{color:#a5d6ff}.tok-com{color:#6e7f99;font-style:italic}
+.tok-num{color:#79c0ff}.tok-fn{color:#d2a8ff}.tok-type{color:#ffa657}
+.tok-dec{color:#7ee787}.tok-op{color:#8b9bb4}
+/* diff lines */
+.code-table tr.diff-add .src{background:rgba(63,185,80,.13);color:#b7f0c2}
+.code-table tr.diff-add .ln{background:rgba(63,185,80,.18);color:#7ee787}
+.code-table tr.diff-del .src{background:rgba(248,81,73,.13);color:#ffc1bc}
+.code-table tr.diff-del .ln{background:rgba(248,81,73,.18);color:#ff9d97}
+.code-table tr.diff-hunk .src{background:rgba(88,166,255,.13);color:#a5d6ff}
+.seg{display:inline-flex;background:var(--inset);border:1px solid var(--border);border-radius:8px;padding:2px;gap:2px}
+.seg button{background:transparent;border:0;color:var(--muted);font-size:11.5px;font-weight:600;padding:3px 10px;border-radius:6px}
+.seg button.active{background:var(--active);color:var(--text)}
+
+/* terminal */
+.terminal{
+  flex:1;overflow:auto;background:#070a0f;padding:13px 15px;
+  font-family:var(--mono);font-size:12px;line-height:1.65;color:#b7c6da;white-space:pre-wrap;word-break:break-word;
+}
+.terminal .cmd{color:#e6edf3;font-weight:700}
+.terminal .cmd::before{content:"$ ";color:var(--green);font-weight:800}
+.terminal .ok{color:#7ee787}.terminal .err{color:#ff9d97}.terminal .dim{color:#5b6b84}
+.terminal .warn{color:#ffd97a}
+
+/* artifacts / audit lists */
+.list{padding:12px;display:flex;flex-direction:column;gap:9px}
+.artifact{
+  display:flex;gap:11px;align-items:flex-start;background:var(--panel2);
+  border:1px solid var(--border);border-radius:11px;padding:11px 13px;transition:.14s;width:100%;
+  text-align:left;color:var(--text);
+}
+.artifact:hover{border-color:var(--border2);background:var(--panel3)}
+.artifact .a-icon{width:34px;height:34px;border-radius:9px;display:grid;place-items:center;font-size:16px;background:var(--inset);border:1px solid var(--border2);flex:0 0 34px}
+.artifact .a-main{flex:1;min-width:0}
+.artifact .a-name{font-weight:700;font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.artifact .a-desc{font-size:11.5px;color:var(--muted);margin-top:1px}
+.artifact .a-meta{font-size:10.5px;color:var(--faint);font-family:var(--mono);margin-top:4px}
+.audit-row{display:flex;gap:10px;padding:8px 4px;border-bottom:1px solid rgba(33,43,61,.6);font-size:12px;align-items:flex-start}
+.audit-row:last-child{border-bottom:0}
+.audit-time{font-family:var(--mono);font-size:10.5px;color:var(--faint);flex:0 0 62px;padding-top:2px}
+.audit-kind{
+  flex:0 0 auto;font-size:9.5px;font-weight:800;letter-spacing:.07em;text-transform:uppercase;
+  padding:2px 7px;border-radius:999px;border:1px solid;margin-top:1px;
+}
+.audit-kind.tool{color:var(--blue);background:var(--blue-bg);border-color:rgba(88,166,255,.35)}
+.audit-kind.approve{color:var(--green);background:var(--green-bg);border-color:rgba(63,185,80,.35)}
+.audit-kind.reject,.audit-kind.block{color:#ff9d97;background:var(--red-bg);border-color:rgba(248,81,73,.4)}
+.audit-kind.net{color:var(--violet);background:var(--violet-bg);border-color:rgba(188,140,255,.35)}
+.audit-kind.sys{color:var(--muted);background:var(--panel3);border-color:var(--border)}
+.audit-text{flex:1;min-width:0;color:var(--text2);word-break:break-word}
+.audit-text .mono{font-family:var(--mono);font-size:11px;color:var(--muted)}
+.redacted{color:var(--amber);letter-spacing:.12em;font-family:var(--mono)}
+
+/* settings */
+.settings{padding:15px;overflow-y:auto}
+.settings h3{font-size:11px;font-weight:800;letter-spacing:.13em;text-transform:uppercase;color:var(--muted);margin:18px 0 11px}
+.settings h3:first-child{margin-top:0}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.key-row{display:flex;gap:7px}.key-row .input{flex:1}
+.safety-box{
+  border:1px solid rgba(63,185,80,.35);background:linear-gradient(180deg,rgba(63,185,80,.08),transparent);
+  border-radius:12px;padding:12px 13px;margin-bottom:6px;
+}
+.safety-box.warn{border-color:rgba(248,81,73,.55);background:linear-gradient(180deg,rgba(248,81,73,.1),transparent)}
+.safety-box .s-head{display:flex;gap:8px;align-items:center;font-weight:700;font-size:13px;margin-bottom:5px}
+.safety-box p{font-size:12px;color:var(--text2)}
+.safety-box .mono{font-family:var(--mono);color:var(--text)}
+.toggle-row{
+  display:flex;gap:11px;align-items:flex-start;padding:10px 2px;border-bottom:1px solid rgba(33,43,61,.65);
+}
+.toggle-row:last-child{border-bottom:0}
+.toggle-row .t-main{flex:1}
+.toggle-row .t-name{font-weight:600;font-size:13px}
+.toggle-row .t-desc{font-size:11.5px;color:var(--muted)}
+.switch{position:relative;width:40px;height:22px;flex:0 0 40px;margin-top:2px}
+.switch input{opacity:0;width:0;height:0;position:absolute}
+.switch .track{
+  position:absolute;inset:0;border-radius:999px;background:var(--panel3);
+  border:1px solid var(--border2);transition:.18s;cursor:pointer;
+}
+.switch .track::after{
+  content:"";position:absolute;width:16px;height:16px;border-radius:50%;background:#8b9bb4;
+  top:2px;left:2px;transition:.18s;
+}
+.switch input:checked + .track{background:rgba(63,185,80,.35);border-color:var(--green)}
+.switch input:checked + .track::after{transform:translateX(18px);background:var(--green)}
+.switch input:focus-visible + .track{outline:2px solid var(--accent2);outline-offset:2px}
+.danger-zone{border:1px solid rgba(248,81,73,.45);background:var(--red-bg);border-radius:12px;padding:13px;margin-top:6px}
+.danger-zone p{font-size:12px;color:#ffb4ae;margin-bottom:10px}
+
+/* modal + toast */
+.modal-back{
+  position:fixed;inset:0;background:rgba(4,6,10,.72);backdrop-filter:blur(3px);
+  display:none;place-items:center;z-index:100;padding:18px;
+}
+.modal-back.show{display:grid}
+.modal{
+  width:min(460px,100%);background:var(--panel2);border:1px solid var(--border2);
+  border-radius:16px;box-shadow:var(--shadow);padding:22px;animation:rise .22s ease both;
+  max-height:86vh;overflow-y:auto;
+}
+.modal h2{font-size:17px;margin-bottom:8px}
+.modal p{color:var(--text2);font-size:13.5px;margin-bottom:10px}
+.modal .actions{display:flex;gap:9px;justify-content:flex-end;margin-top:18px;flex-wrap:wrap}
+.checkpoint-row{
+  display:flex;gap:10px;align-items:center;width:100%;text-align:left;background:var(--panel);
+  border:1px solid var(--border);border-radius:10px;padding:10px 12px;color:var(--text);margin-bottom:7px;transition:.14s;
+}
+.checkpoint-row:hover{border-color:var(--accent);background:var(--panel3)}
+.toasts{position:fixed;bottom:18px;right:18px;z-index:120;display:flex;flex-direction:column;gap:8px;max-width:min(380px,90vw)}
+.toast{
+  background:var(--panel3);border:1px solid var(--border2);border-left:3px solid var(--accent2);
+  border-radius:10px;padding:10px 14px;font-size:13px;box-shadow:var(--shadow);animation:rise .25s ease both;
+}
+.toast.ok{border-left-color:var(--green)}.toast.err{border-left-color:var(--red)}.toast.warn{border-left-color:var(--amber)}
+
+/* command palette */
+.palette-back{
+  position:fixed;inset:0;background:rgba(4,6,10,.66);backdrop-filter:blur(3px);
+  display:none;justify-items:center;align-items:start;z-index:110;padding:12vh 18px 18px;
+}
+.palette-back.show{display:grid}
+.palette{
+  width:min(560px,100%);background:var(--panel2);border:1px solid var(--border2);
+  border-radius:14px;box-shadow:var(--shadow);overflow:hidden;animation:rise .18s ease both;
+}
+.palette input{
+  width:100%;background:var(--inset);border:0;border-bottom:1px solid var(--border);
+  padding:14px 16px;font-size:15px;color:var(--text);
+}
+.palette input:focus{outline:none}
+.palette input::placeholder{color:var(--faint)}
+.palette-list{max-height:46vh;overflow-y:auto;padding:6px}
+.palette-item{
+  display:flex;align-items:center;gap:10px;width:100%;text-align:left;background:transparent;
+  border:1px solid transparent;border-radius:9px;padding:9px 11px;color:var(--text);font-size:13.5px;
+}
+.palette-item .p-icon{flex:0 0 22px;text-align:center}
+.palette-item .p-main{flex:1;min-width:0}
+.palette-item .p-title{font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.palette-item .p-hint{font-size:11.5px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.palette-item .p-keys{flex:0 0 auto;color:var(--faint);font-size:11px}
+.palette-item.selected{background:var(--active);border-color:var(--border2)}
+.palette-empty{padding:18px;text-align:center;color:var(--faint);font-size:13px}
+.palette-foot{
+  display:flex;gap:14px;padding:8px 14px;border-top:1px solid var(--border);
+  font-size:11px;color:var(--faint);background:var(--panel);
+}
+
+/* evals pane */
+.eval-summary{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:12px}
+.eval-score{font-size:26px;font-weight:800;letter-spacing:-.02em}
+.eval-score.pass{color:var(--green)}.eval-score.fail{color:#ff9d97}
+.eval-cat{
+  font-size:11px;font-weight:700;padding:3px 9px;border-radius:999px;border:1px solid var(--border2);
+  background:var(--panel3);color:var(--text2);font-family:var(--mono);
+}
+.eval-case{
+  background:var(--panel2);border:1px solid var(--border);border-radius:11px;
+  padding:10px 12px;margin-bottom:8px;
+}
+.eval-case-head{display:flex;gap:9px;align-items:center;width:100%;text-align:left;
+  background:transparent;border:0;color:var(--text);padding:0}
+.eval-mark{flex:0 0 auto;width:22px;height:22px;border-radius:7px;display:grid;place-items:center;
+  font-size:12px;font-weight:800;border:1px solid var(--border2);background:var(--inset);color:var(--muted)}
+.eval-mark.pass{color:var(--green);background:var(--green-bg);border-color:rgba(63,185,80,.45)}
+.eval-mark.fail{color:#ff9d97;background:var(--red-bg);border-color:rgba(248,81,73,.5)}
+.eval-case-main{flex:1;min-width:0}
+.eval-case-title{font-weight:700;font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.eval-case-sub{font-size:11px;color:var(--muted);font-family:var(--mono);
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.eval-checks{display:none;margin-top:9px;border-top:1px solid var(--border);padding-top:8px}
+.eval-case.open .eval-checks{display:block}
+.eval-check{display:flex;gap:8px;font-size:12px;padding:3px 2px;color:var(--text2);align-items:flex-start}
+.eval-check .c-mark{flex:0 0 auto;font-weight:800}
+.eval-check.pass .c-mark{color:var(--green)}
+.eval-check.fail{color:#ffb4ae}.eval-check.fail .c-mark{color:var(--red)}
+.eval-check .c-detail{color:var(--faint);font-family:var(--mono);font-size:11px;word-break:break-word}
+
+/* keyboard shortcuts help */
+.shortcut-table{width:100%;border-collapse:collapse;margin:6px 0 4px}
+.shortcut-table td{padding:6px 4px;border-bottom:1px solid rgba(33,43,61,.65);font-size:13px;color:var(--text2)}
+.shortcut-table td:first-child{width:150px;color:var(--text);white-space:nowrap}
+.shortcut-table tr:last-child td{border-bottom:0}
+</style>
+</head>
+<body>
+
+
+<!-- ======================= top bar ======================= -->
+<header class="topbar">
+  <button class="icon-btn" id="toggle-left" title="Toggle Agent Manager" aria-label="Toggle sidebar">☰</button>
+  <div class="logo">
+    <div class="logo-mark" aria-hidden="true">
+      <svg viewBox="0 0 24 24" fill="none"><path d="M12 2.5 20 5.8v6.1c0 5-3.4 8.2-8 9.6-4.6-1.4-8-4.6-8-9.6V5.8L12 2.5Z" fill="rgba(255,255,255,.22)" stroke="#fff" stroke-width="1.7" stroke-linejoin="round"/><path d="m8.6 12.1 2.4 2.4 4.5-4.9" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+    </div>
+    <div>
+      <div class="logo-name">Aegis<span class="grad">.</span></div>
+      <div class="logo-sub">Local Agent Harness</div>
+    </div>
+  </div>
+  <div class="topbar-spacer"></div>
+  <div class="endpoint-badge" id="endpoint-badge" title="Your API key is sent only to this endpoint">
+    <span class="lock" id="endpoint-lock">🔒 HTTPS</span>
+    <span class="endpoint-host" id="endpoint-host">api.openai.com</span>
+    <span class="endpoint-note" id="endpoint-note">key never leaves this machine except to this host</span>
+  </div>
+  <span class="sandbox-badge none" id="sandbox-badge" title="OS sandbox confining shell commands to the workspace">sandbox: …</span>
+  <button class="btn small" id="btn-palette" title="Command palette (Ctrl/Cmd+K)">⌘K Commands</button>
+  <button class="btn small" id="btn-demo" title="Start a mock demo task (no API key needed)">▶ Demo</button>
+  <button class="icon-btn" id="toggle-right" title="Toggle editor panel" aria-label="Toggle right panel">◧</button>
+</header>
+
+<div class="banner" id="offline-banner" role="status">
+  <span>⚠</span>
+  <span><b>Offline demo mode</b> — the Aegis backend isn't reachable, so you're viewing a built-in mock session. Nothing is being sent anywhere.</span>
+  <span class="spacer"></span>
+  <button id="banner-demo">▶ Run mock task</button>
+  <button id="banner-retry">↻ Retry connection</button>
+</div>
+
+<div class="layout" id="layout">
+
+  <!-- ======================= left: Agent Manager ======================= -->
+  <aside class="left" id="left-panel" aria-label="Agent Manager">
+    <div class="side-section">
+      <div class="side-title">Agent Manager <span class="count" id="task-count">0</span><span class="spacer"></span><span title="Tasks run locally; only model calls leave this machine">🛡</span></div>
+      <button class="btn primary block" id="btn-new-task">＋ New Task</button>
+    </div>
+
+    <div class="side-section" style="padding-top:8px">
+      <div class="field">
+        <label for="workspace-input">Workspace</label>
+        <input class="input mono" id="workspace-input" value="~/projects/api-gateway" spellcheck="false" autocomplete="off">
+      </div>
+      <div class="field">
+        <label>Autonomy mode</label>
+        <div class="mode-grid" id="mode-grid" role="radiogroup" aria-label="Autonomy mode">
+          <button class="mode-opt" data-mode="plan" role="radio" aria-checked="false">
+            <span class="m-name">🗺 Plan</span><span class="m-desc">Read-only. Proposes a plan, changes nothing.</span>
+          </button>
+          <button class="mode-opt selected" data-mode="approve-writes" role="radio" aria-checked="true">
+            <span class="m-name">✏️ Approve writes</span><span class="m-desc">Ask before every file change.</span>
+          </button>
+          <button class="mode-opt" data-mode="approve-shell" role="radio" aria-checked="false">
+            <span class="m-name">⌨️ Approve shell</span><span class="m-desc">Writes freely, asks before shell.</span>
+          </button>
+          <button class="mode-opt danger-mode" data-mode="full-auto" role="radio" aria-checked="false">
+            <span class="m-name">⚡ Full auto</span><span class="m-desc">No prompts. Caps &amp; denylist still apply.</span>
+          </button>
+        </div>
+      </div>
+      <div class="grid2">
+        <div class="field">
+          <label for="provider-select">Provider</label>
+          <select class="input" id="provider-select">
+            <option value="openai">OpenAI-compatible</option>
+            <option value="anthropic">Anthropic</option>
+            <option value="local">Local (Ollama)</option>
+            <option value="mock">Mock / demo</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="model-select">Model</label>
+          <select class="input" id="model-select"></select>
+        </div>
+      </div>
+    </div>
+
+    <div class="side-title" style="padding:4px 14px 0">Tasks</div>
+    <div class="task-list" id="task-list" role="listbox" aria-label="Tasks"></div>
+
+    <div class="spend" aria-label="Spend meter">
+      <div class="side-title" style="margin-bottom:6px">Spend this session</div>
+      <div class="spend-head"><span class="spend-cost" id="spend-cost">$0.00</span><span class="spend-cap" id="spend-cap">of $5.00 cap</span></div>
+      <div class="spend-sub" id="spend-tokens">0 tokens · 0 in / 0 out</div>
+      <div class="meter"><div class="meter-fill" id="spend-bar" style="width:0%"></div></div>
+      <div class="spend-foot"><span id="spend-pct">0%</span><span>hard cap stops the agent</span></div>
+      <div class="spend-warn" id="spend-warn"></div>
+    </div>
+  </aside>
+
+  <!-- ======================= center: chat ======================= -->
+  <main class="center" aria-label="Agent conversation">
+    <div class="chat-head">
+      <span class="dot idle" id="chat-dot"></span>
+      <div class="chat-head-main">
+        <div class="chat-title" id="chat-title">New task</div>
+        <div class="chat-sub" id="chat-sub">Describe what to build — the agent plans, asks, then acts.</div>
+      </div>
+      <span class="status-chip idle" id="chat-status">idle</span>
+      <button class="btn small ghost" id="btn-export" title="Export this session as redacted JSON (no API key)">⬇ Export</button>
+      <button class="btn small ghost" id="btn-import" title="Import a previously exported session JSON">⬆ Import</button>
+      <input type="file" id="import-file" accept=".json,application/json" hidden>
+      <button class="btn small ghost" id="btn-checkpoints" title="Restore a checkpoint (undo agent changes)">↩ Undo</button>
+    </div>
+    <div class="timeline" id="timeline" aria-label="Steps timeline"></div>
+    <div class="stream" id="stream"><div class="stream-inner" id="stream-inner"></div></div>
+    <div class="composer-wrap">
+      <div class="composer">
+        <textarea id="composer" rows="2" placeholder="Ask the agent to build, fix, or explain something in this workspace…" aria-label="Message the agent"></textarea>
+        <div class="composer-bar">
+          <span class="ctx" id="composer-ctx">approve writes · gpt-5.2</span>
+          <span class="spacer"></span>
+          <span class="ctx" id="composer-chars"></span>
+          <button class="send-btn" id="btn-send" title="Send (Ctrl+Enter)" aria-label="Send">↑</button>
+        </div>
+      </div>
+      <div class="composer-hints">
+        <span><kbd>Ctrl</kbd>+<kbd>Enter</kbd> send</span>
+        <span><kbd>Ctrl</kbd>+<kbd>K</kbd> command palette</span>
+        <span><kbd>?</kbd> keyboard shortcuts</span>
+        <span>🛡 secrets are redacted as <span class="redacted">•••</span> before display &amp; logging</span>
+      </div>
+    </div>
+  </main>
+
+  <!-- ======================= right: tabs ======================= -->
+  <aside class="right" id="right-panel" aria-label="Editor and tools">
+    <div class="tabs" role="tablist">
+      <button class="tab active" data-tab="editor" role="tab">🗂 Editor</button>
+      <button class="tab" data-tab="terminal" role="tab">⌨ Terminal</button>
+      <button class="tab" data-tab="artifacts" role="tab">✦ Artifacts <span class="badge" id="artifact-badge" style="display:none">0</span></button>
+      <button class="tab" data-tab="audit" role="tab">🧾 Audit</button>
+      <button class="tab" data-tab="evals" role="tab">🧪 Evals</button>
+      <button class="tab" data-tab="settings" role="tab">⚙ Settings</button>
+    </div>
+
+    <!-- Editor -->
+    <section class="tab-pane active" id="pane-editor">
+      <div class="pane-head">
+        <span class="title mono" id="tree-root">~/projects/api-gateway</span>
+        <button class="btn small ghost" id="btn-refresh-files" title="Refresh file tree">↻</button>
+      </div>
+      <div class="editor-split">
+        <div class="tree" id="file-tree"></div>
+        <div class="file-view">
+          <div class="file-tabs" id="file-tabs"></div>
+          <div class="pane-head" style="border-bottom:0;padding-top:6px;padding-bottom:6px">
+            <span class="title mono" id="file-path">Select a file</span>
+            <div class="seg" id="view-seg">
+              <button data-view="code" class="active">Code</button>
+              <button data-view="diff">Diff</button>
+            </div>
+          </div>
+          <div class="code-view" id="code-view"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Terminal -->
+    <section class="tab-pane" id="pane-terminal">
+      <div class="pane-head"><span class="title">Shell output</span><span class="mono">sandboxed · workspace only</span>
+        <button class="btn small ghost" id="btn-clear-term">Clear</button></div>
+      <div class="terminal" id="terminal"></div>
+    </section>
+
+    <!-- Artifacts -->
+    <section class="tab-pane" id="pane-artifacts">
+      <div class="pane-head"><span class="title">Artifacts</span><span class="mono">plans · walkthroughs · files produced</span></div>
+      <div class="pane-scroll"><div class="list" id="artifact-list"></div></div>
+    </section>
+
+    <!-- Audit -->
+    <section class="tab-pane" id="pane-audit">
+      <div class="pane-head"><span class="title">Audit log</span><span class="mono">every tool call, approval &amp; network hop</span>
+        <button class="btn small ghost" id="btn-refresh-audit">↻</button></div>
+      <div class="pane-scroll"><div class="list" id="audit-list" style="gap:0"></div></div>
+    </section>
+
+    <!-- Evals -->
+    <section class="tab-pane" id="pane-evals">
+      <div class="pane-head"><span class="title">Agent evals</span><span class="mono">scripted mock · offline · no key</span>
+        <button class="btn small primary" id="btn-run-evals">▶ Run evals</button></div>
+      <div class="pane-scroll"><div class="list" id="eval-list"></div></div>
+    </section>
+
+    <!-- Settings -->
+    <section class="tab-pane" id="pane-settings">
+      <div class="pane-head"><span class="title">Settings</span><span class="mono">stored locally · 127.0.0.1 only</span></div>
+      <div class="settings pane-scroll">
+        <div class="safety-box" id="settings-safety">
+          <div class="s-head"><span id="settings-safety-icon">🔒</span><span id="settings-safety-title">Endpoint is HTTPS</span></div>
+          <p id="settings-safety-text">Your key never leaves this machine except to <span class="mono" id="settings-safety-host">api.openai.com</span>, over TLS. It is never written to logs, the audit trail, or task history.</p>
+        </div>
+
+        <h3>Model endpoint</h3>
+        <div class="field">
+          <label for="s-base-url">Base URL</label>
+          <input class="input mono" id="s-base-url" value="https://api.openai.com/v1" spellcheck="false" autocomplete="off">
+          <div class="hint" id="s-base-hint">Any OpenAI-compatible endpoint works. Plain http:// is flagged and blocked when HTTPS-only is on.</div>
+        </div>
+        <div class="field">
+          <label for="s-api-key">API key</label>
+          <div class="key-row">
+            <input class="input mono" id="s-api-key" type="password" placeholder="sk-••••••••••••••••" autocomplete="off">
+            <button class="btn small" id="btn-toggle-key" type="button">Show</button>
+          </div>
+          <div class="hint" id="s-key-hint">Saved key is shown masked. Leave blank to keep the current key.</div>
+        </div>
+        <div class="grid2">
+          <div class="field"><label for="s-provider">Provider</label>
+            <select class="input" id="s-provider">
+              <option value="openai">OpenAI-compatible</option>
+              <option value="anthropic">Anthropic</option>
+              <option value="local">Local (Ollama)</option>
+              <option value="mock">Mock / demo</option>
+            </select></div>
+          <div class="field"><label for="s-model">Default model</label>
+            <input class="input mono" id="s-model" value="gpt-5.2" spellcheck="false"></div>
+        </div>
+
+        <h3>Rates &amp; caps</h3>
+        <div class="grid2">
+          <div class="field"><label for="s-rate-in">Input $ / 1M tokens</label>
+            <input class="input mono" id="s-rate-in" type="number" step="0.01" min="0" value="1.25"></div>
+          <div class="field"><label for="s-rate-out">Output $ / 1M tokens</label>
+            <input class="input mono" id="s-rate-out" type="number" step="0.01" min="0" value="10.00"></div>
+          <div class="field"><label for="s-cap-usd">Spend cap (USD)</label>
+            <input class="input mono" id="s-cap-usd" type="number" step="0.50" min="0" value="5.00"></div>
+          <div class="field"><label for="s-cap-tokens">Token cap</label>
+            <input class="input mono" id="s-cap-tokens" type="number" step="10000" min="0" value="2000000"></div>
+        </div>
+        <div class="hint" style="font-size:11px;color:var(--faint);margin-bottom:4px">The agent hard-stops at the cap. The meter turns amber at 80%.</div>
+
+        <h3>Safety</h3>
+        <div class="toggle-row">
+          <div class="t-main"><div class="t-name">Secret denylist</div>
+            <div class="t-desc">Block reads/writes of <span class="inline-code">.env</span>, keys &amp; credential files; redact secret-shaped strings everywhere.</div></div>
+          <label class="switch"><input type="checkbox" id="s-secret-denylist" checked><span class="track"></span></label>
+        </div>
+        <div class="toggle-row">
+          <div class="t-main"><div class="t-name">HTTPS-only endpoints</div>
+            <div class="t-desc">Refuse to send your key to a plain http:// endpoint (localhost exempt).</div></div>
+          <label class="switch"><input type="checkbox" id="s-https-only" checked><span class="track"></span></label>
+        </div>
+        <div class="toggle-row">
+          <div class="t-main"><div class="t-name">Canary probes</div>
+            <div class="t-desc">Plant fake secrets in the workspace; if one ever appears in a tool call or request, halt and alert.</div></div>
+          <label class="switch"><input type="checkbox" id="s-canary" checked><span class="track"></span></label>
+        </div>
+
+        <div style="display:flex;gap:9px;margin-top:18px">
+          <button class="btn primary" id="btn-save-settings" style="flex:1">Save settings</button>
+          <button class="btn" id="btn-test-endpoint">Test endpoint</button>
+        </div>
+
+        <h3>Danger zone</h3>
+        <div class="danger-zone">
+          <p><b>Wipe sessions + key.</b> Deletes all task history, audit logs, checkpoints and the stored API key from this machine. This cannot be undone.</p>
+          <button class="btn danger block" id="btn-wipe">🗑 Wipe sessions + key</button>
+        </div>
+        <p style="font-size:11px;color:var(--faint);margin-top:14px;text-align:center">Aegis runs on 127.0.0.1 and requires a local auth token.<br>No telemetry. No cloud sync. Your code stays yours.</p>
+      </div>
+    </section>
+  </aside>
+</div>
+
+<!-- modal + toasts -->
+<div class="modal-back" id="modal-back"><div class="modal" id="modal" role="dialog" aria-modal="true"></div></div>
+<div class="palette-back" id="palette-back">
+  <div class="palette" role="dialog" aria-modal="true" aria-label="Command palette">
+    <input id="palette-input" type="text" placeholder="Type a command or task name…" autocomplete="off" spellcheck="false"
+           role="combobox" aria-expanded="true" aria-controls="palette-list" aria-activedescendant="">
+    <div class="palette-list" id="palette-list" role="listbox" aria-label="Commands"></div>
+    <div class="palette-foot"><span>↑↓ navigate</span><span>↵ run</span><span>esc close</span></div>
+  </div>
+</div>
+<div class="toasts" id="toasts"></div>
+<script>
+"use strict";
+/* ================================================================
+   Aegis frontend — vanilla JS, no dependencies.
+   Talks to the local backend on 127.0.0.1 with X-Aegis-Token.
+   If the backend is unreachable, falls back to a built-in demo
+   session so the UI is fully explorable offline.
+   ================================================================ */
+const $  = (s, r=document) => r.querySelector(s);
+const $$ = (s, r=document) => [...r.querySelectorAll(s)];
+/* The backend embeds the per-run token only in the authenticated
+   page; the ?token= form is the bootstrap from the printed URL.
+   Strip it from the address bar/history immediately after reading. */
+const EMBEDDED_TOKEN = "__AEGIS_TOKEN__";
+const TOKEN = EMBEDDED_TOKEN.startsWith("__")
+  ? (new URLSearchParams(location.search).get("token") || "")
+  : EMBEDDED_TOKEN;
+if (new URLSearchParams(location.search).has("token")) {
+  const clean = new URL(location.href);
+  clean.searchParams.delete("token");
+  history.replaceState(null, "", clean.pathname + clean.search + clean.hash);
+}
+
+/* ---------------- state ---------------- */
+const state = {
+  online:false, demo:false,
+  config:{ base_url:"https://api.openai.com/v1", api_key_masked:"", provider:"openai",
+           model:"gpt-5.2", rate_in:1.25, rate_out:10.00, cap_usd:5, cap_tokens:2000000,
+           safety:{secret_denylist:true, https_only:true, canary_probes:true} },
+  models:["gpt-5.2","gpt-5.2-mini","gpt-5.1","claude-sonnet-4-5","claude-opus-4-5","llama-3.3-70b (local)"],
+  mode:"approve-writes",
+  tasks:[], activeId:null, events:{},        // events[taskId] = [event,...]
+  usage:{in:0,out:0,cost:0},
+  files:null, openFile:null, fileContent:"", fileView:"code", openTabs:[],
+  artifacts:[], audit:[], terminal:[], checkpoints:[],
+  evals:{cases:[],report:null,running:false},
+  streaming:{}, toolCards:{},                 // taskId -> live msg idx / tool id -> card
+  fileShowAll:false,
+  newTaskPending:true,
+};
+const MODE_LABEL = {plan:"plan only","approve-writes":"approve writes","approve-shell":"approve shell","full-auto":"full auto ⚡"};
+const STATUS_LABEL = {planning:"planning",working:"working",waiting:"waiting for you",done:"done",error:"error",idle:"idle"};
+
+/* ---------------- small utils ---------------- */
+function esc(s){return String(s==null?"":s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]))}
+/* Redact secret-shaped strings before ANY display or logging. */
+function redact(s){
+  return String(s==null?"":s)
+    .replace(/\b(sk-[A-Za-z0-9_-]{8,}|sk-ant-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|glpat-[A-Za-z0-9_-]{16,}|[AS]KIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{20,}|ya29\.[A-Za-z0-9_-]{10,}|hf_[A-Za-z0-9]{20,})/g,"•••")
+    .replace(/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{5,}/g,"•••")
+    .replace(/(["']?[A-Za-z0-9_-]*?(?:api[_-]?key|apikey|access[_-]?token|auth[_-]?token|secret|password|passwd|private[_-]?key|credentials?|token)["']?\s*[:=]\s*["']?)(?![0-9]+(?:[\s"',}\]]|$))[^\s"',}\]]{4,}/gi,"$1•••")
+    .replace(/(:\/\/[^\/\s:@]+:)[^@\s\/]+(@)/g,"$1•••$2")
+    .replace(/((?:Bearer|Basic)\s+)[A-Za-z0-9._+/=-]{8,}/gi,"$1•••");
+}
+/* Class-name contexts: only allow identifier characters. */
+function cls(s){return String(s==null?"":s).replace(/[^A-Za-z0-9_-]/g,"")}
+function safe(s){return esc(redact(s))}
+/* Perf: coalesce bursty renders (streamed tokens, terminal/audit
+   appends) into one paint per frame instead of rebuilding the whole
+   stream DOM per token — that was O(events^2) over a long task. */
+const _scheduledRenders=new Set();
+function scheduleRender(key,fn){
+  if(_scheduledRenders.has(key)) return;
+  _scheduledRenders.add(key);
+  const run=()=>{_scheduledRenders.delete(key); fn();};
+  if(window.requestAnimationFrame) requestAnimationFrame(run);
+  else setTimeout(run,16);
+}
+function debounce(fn,ms){
+  let timer=null;
+  return (...args)=>{ clearTimeout(timer);
+    timer=setTimeout(()=>fn(...args),ms); };
+}
+function fmtNum(n){return Number(n||0).toLocaleString("en-US")}
+function fmtUSD(n){n=Number(n||0);return "$"+(n<0.01&&n>0?n.toFixed(4):n.toFixed(2))}
+function fmtTime(ts){
+  if(!ts) return "";
+  const d=new Date(ts); if(isNaN(d)) return String(ts);
+  const today=new Date().toDateString()===d.toDateString();
+  return today ? d.toLocaleTimeString([], {hour:"2-digit",minute:"2-digit"})
+               : d.toLocaleDateString([], {month:"short",day:"numeric"});
+}
+function toast(msg,kind=""){
+  const el=document.createElement("div"); el.className="toast "+kind; el.innerHTML=safe(msg);
+  $("#toasts").appendChild(el);
+  setTimeout(()=>{el.style.opacity="0";el.style.transition="opacity .4s";setTimeout(()=>el.remove(),420)},4200);
+}
+function mdLite(text){ /* tiny markdown: **bold**, `code`, line breaks kept by pre-wrap */
+  return safe(text)
+    .replace(/\*\*([^*]+)\*\*/g,"<b>$1</b>")
+    .replace(/`([^`\n]+)`/g,'<code>$1</code>');
+}
+function asArray(v,keys){
+  if(Array.isArray(v)) return v;
+  if(v&&typeof v==="object") for(const k of keys||["items","tasks","models","files","entries","data","results"]) if(Array.isArray(v[k])) return v[k];
+  return [];
+}
+function pick(obj,...keys){ if(!obj||typeof obj!=="object") return undefined;
+  for(const k of keys) if(obj[k]!==undefined&&obj[k]!==null) return obj[k]; return undefined; }
+
+/* ---------------- API client ---------------- */
+async function api(path,opts={}){
+  const ctrl=new AbortController();
+  const timer=setTimeout(()=>ctrl.abort(),opts.timeout||6000);
+  try{
+    const res=await fetch(path,{
+      method:opts.method||"GET",
+      headers:Object.assign({"Content-Type":"application/json"},
+        TOKEN?{"X-Aegis-Token":TOKEN}:{},opts.headers||{}),
+      body:opts.body!==undefined?JSON.stringify(opts.body):undefined,
+      signal:ctrl.signal,
+    });
+    clearTimeout(timer);
+    const text=await res.text();
+    let data=null; try{data=text?JSON.parse(text):null}catch(e){data=text}
+    if(!res.ok) throw new Error((data&&data.error)||("HTTP "+res.status));
+    return data;
+  }catch(e){ clearTimeout(timer); throw e; }
+}
+/* SSE over fetch so we can send the auth header (EventSource cannot). */
+async function streamEvents(taskId){
+  const res=await fetch("/api/tasks/"+encodeURIComponent(taskId)+"/events",{
+    headers:Object.assign({"Accept":"text/event-stream"},TOKEN?{"X-Aegis-Token":TOKEN}:{}),
+  });
+  if(!res.ok||!res.body) throw new Error("events HTTP "+res.status);
+  const reader=res.body.getReader(), dec=new TextDecoder();
+  let buf="";
+  for(;;){
+    const {done,value}=await reader.read();
+    if(done) break;
+    buf+=dec.decode(value,{stream:true});
+    let idx;
+    while((idx=buf.indexOf("\n\n"))>=0){
+      const frame=buf.slice(0,idx); buf=buf.slice(idx+2);
+      let type=null,data="";
+      for(const line of frame.split("\n")){
+        if(line.startsWith("event:")) type=line.slice(6).trim();
+        else if(line.startsWith("data:")) data+=line.slice(5).trim();
+      }
+      if(!data) continue;
+      let parsed; try{parsed=JSON.parse(data)}catch(e){parsed={data}}
+      handleEvent(taskId, parsed.type||type||"status", parsed.data!==undefined?parsed.data:parsed);
+    }
+  }
+}
+
+/* ---------------- safety banner ---------------- */
+function endpointInfo(url){
+  try{
+    const u=new URL(url);
+    const local=["127.0.0.1","localhost","::1"].includes(u.hostname);
+    return {host:u.host,https:u.protocol==="https:",local,ok:u.protocol==="https:"||local};
+  }catch(e){ return {host:String(url||"—"),https:false,local:false,ok:false}; }
+}
+function renderSafety(){
+  const info=endpointInfo(state.config.base_url);
+  const badge=$("#endpoint-badge");
+  badge.classList.toggle("insecure",!info.ok);
+  badge.classList.toggle("local",info.local);
+  $("#endpoint-host").textContent=info.host;
+  $("#endpoint-lock").textContent=info.local?"⌂ LOCAL":info.https?"🔒 HTTPS":"⚠ HTTP — NOT ENCRYPTED";
+  $("#endpoint-note").textContent=info.local
+    ?"model runs on this machine — nothing leaves it"
+    :"key never leaves this machine except to this host";
+  const box=$("#settings-safety");
+  box.classList.toggle("warn",!info.ok);
+  $("#settings-safety-icon").textContent=info.local?"⌂":info.https?"🔒":"⚠️";
+  $("#settings-safety-title").textContent=info.local?"Local endpoint — fully offline"
+    :info.https?"Endpoint is HTTPS":"⚠ Endpoint is plain HTTP";
+  /* #settings-safety-host lives inside #settings-safety-text, whose
+     innerHTML below replaces it — guard so repeat calls don't throw. */
+  const safetyHost=$("#settings-safety-host");
+  if(safetyHost) safetyHost.textContent=info.host;
+  $("#settings-safety-text").innerHTML=info.local
+    ?'Requests go to <span class="mono">'+esc(info.host)+'</span> on this machine. No key is needed and nothing leaves the device.'
+    :info.https
+    ?'Your key never leaves this machine except to <span class="mono">'+esc(info.host)+'</span>, over TLS. It is never written to logs, the audit trail, or task history.'
+    :'<b>Warning:</b> traffic to <span class="mono">'+esc(info.host)+'</span> is <b>unencrypted</b> — anyone on the network path could read your key and code. Switch to https:// or enable HTTPS-only to block this.';
+  $("#s-base-hint").textContent=!info.ok
+    ?"⚠ Plain http:// endpoint. "+(state.config.safety.https_only?"HTTPS-only is ON, so the backend will refuse to send your key here.":"HTTPS-only is OFF — your key would travel unencrypted.")
+    :"Any OpenAI-compatible endpoint works. Plain http:// is flagged and blocked when HTTPS-only is on.";
+}
+
+/* OS sandbox badge: effective level + network, from /api/sandbox. */
+async function refreshSandboxBadge(){
+  const badge=$("#sandbox-badge"); if(!badge) return;
+  try{
+    const sb=await api("/api/sandbox",{timeout:2500});
+    const level=sb.level||"none";
+    badge.textContent="sandbox: "+level+" · network "+(sb.network?"on":"off");
+    badge.classList.toggle("none",level==="none");
+    badge.title=sb.error||sb.reason||("Shell commands run under "+level+
+      " (mode "+(sb.mode||"auto")+"), confined to the workspace");
+  }catch(e){ badge.textContent="sandbox: unknown"; badge.classList.add("none"); }
+}
+
+/* ---------------- spend meter ---------------- */
+function renderSpend(){
+  const {in:tin,out:tout,cost}=state.usage;
+  const cap=Number(state.config.cap_usd)||0;
+  const pct=cap>0?Math.min(100,(cost/cap)*100):0;
+  $("#spend-cost").textContent=fmtUSD(cost);
+  $("#spend-cap").textContent=cap>0?"of "+fmtUSD(cap)+" cap":"no cap set";
+  $("#spend-tokens").textContent=fmtNum(tin+tout)+" tokens · "+fmtNum(tin)+" in / "+fmtNum(tout)+" out";
+  const bar=$("#spend-bar");
+  bar.style.width=pct+"%";
+  bar.className="meter-fill"+(pct>=100?" over":pct>=80?" warn":"");
+  $("#spend-pct").textContent=pct.toFixed(pct<10?1:0)+"% of cap";
+  const warn=$("#spend-warn");
+  if(pct>=100){warn.className="spend-warn show over";warn.textContent="⛔ Spend cap reached — the agent is hard-stopped. Raise the cap in Settings to continue.";}
+  else if(pct>=80){warn.className="spend-warn show";warn.textContent="⚠ "+pct.toFixed(0)+"% of your spend cap used. The agent stops automatically at "+fmtUSD(cap)+".";}
+  else warn.className="spend-warn";
+}
+function applyUsage(data){
+  if(!data||typeof data!=="object") return;
+  const tin=pick(data,"input_tokens","prompt_tokens","tokens_in","in");
+  const tout=pick(data,"output_tokens","completion_tokens","tokens_out","out");
+  const total=pick(data,"total_tokens","tokens");
+  const cost=pick(data,"cost_usd","cost","estimated_cost_usd","usd");
+  if(tin!==undefined) state.usage.in=Number(tin)||0;
+  if(tout!==undefined) state.usage.out=Number(tout)||0;
+  if(total!==undefined&&tin===undefined&&tout===undefined) state.usage.in=Number(total)||0;
+  if(cost!==undefined) state.usage.cost=Number(cost)||0;
+  else state.usage.cost=(state.usage.in/1e6)*(Number(state.config.rate_in)||0)
+                        +(state.usage.out/1e6)*(Number(state.config.rate_out)||0);
+  renderSpend();
+}
+
+/* ---------------- tasks / sidebar ---------------- */
+function taskById(id){return state.tasks.find(t=>String(t.id)===String(id))}
+function activeTask(){return taskById(state.activeId)}
+function renderTasks(){
+  const list=$("#task-list");
+  $("#task-count").textContent=state.tasks.length;
+  if(!state.tasks.length){
+    list.innerHTML='<div class="empty-note">No tasks yet.<br>Start one below — it runs locally.</div>';
+    return;
+  }
+  list.innerHTML=state.tasks.map(t=>`
+    <button class="task-item ${String(t.id)===String(state.activeId)?"active":""}" data-task="${esc(t.id)}" role="option" aria-selected="${String(t.id)===String(state.activeId)}">
+      <span class="dot ${cls(t.status||"idle")}"></span>
+      <span class="task-main">
+        <span class="task-title">${safe(t.title||t.prompt||"Untitled task")}</span>
+        <span class="task-meta" style="display:block">${safe(t.model||state.config.model)} · ${safe(MODE_LABEL[t.mode]||t.mode||"")}${t.workspace?" · "+safe(t.workspace):""}</span>
+      </span>
+      <span class="task-time">${esc(fmtTime(t.updated_at||t.created_at))}</span>
+    </button>`).join("");
+  $$(".task-item",list).forEach(el=>el.addEventListener("click",()=>selectTask(el.dataset.task)));
+}
+function renderChatHead(){
+  const t=activeTask();
+  $("#chat-title").textContent=t?(t.title||t.prompt||"Task"):"New task";
+  $("#chat-sub").textContent=t
+    ?[t.workspace,t.model||state.config.model,MODE_LABEL[t.mode]||t.mode].filter(Boolean).join("  ·  ")
+    :"Describe what to build — the agent plans, asks, then acts.";
+  const st=t?(t.status||"idle"):"idle";
+  $("#chat-dot").className="dot "+st;
+  const chip=$("#chat-status"); chip.className="status-chip "+st; chip.textContent=STATUS_LABEL[st]||st;
+  $("#composer-ctx").textContent=(MODE_LABEL[state.mode]||state.mode)+" · "+($("#model-select").value||state.config.model)
+    +(state.demo?" · offline demo":"");
+}
+function setTaskStatus(id,status){
+  const t=taskById(id); if(t){t.status=status;t.updated_at=Date.now();}
+  renderTasks(); if(String(id)===String(state.activeId)) renderChatHead();
+}
+function selectTask(id){
+  state.activeId=id; state.newTaskPending=false;
+  renderTasks(); renderChatHead(); renderStream(); renderTimeline(); renderArtifacts();
+  $("#composer").focus();
+}
+function newTask(){
+  state.activeId=null; state.newTaskPending=true;
+  renderTasks(); renderChatHead(); renderStream(); renderTimeline();
+  const c=$("#composer"); c.value=""; c.focus();
+}
+
+/* ---------------- chat stream rendering ---------------- */
+const TOOL_ICON={read_file:"📄",write_file:"✏️",edit_file:"✏️",create_file:"✏️",delete_file:"🗑",
+  run_shell:"⌨️",shell:"⌨️",bash:"⌨️",run_command:"⌨️",search:"🔎",grep:"🔎",list_files:"🗂",
+  web_fetch:"🌐",fetch:"🌐",test:"🧪",run_tests:"🧪",git:"⎇"};
+function toolIcon(name){return TOOL_ICON[name]||"🔧"}
+function riskOf(name){
+  if(/shell|bash|command|exec/.test(name||"")) return "shell";
+  if(/write|edit|create|delete|patch|move/.test(name||"")) return "write";
+  return "read";
+}
+function prettyJSON(v){
+  if(v===undefined||v===null) return "";
+  if(typeof v==="string") return redact(v);
+  try{return redact(JSON.stringify(v,null,2))}catch(e){return redact(String(v))}
+}
+function planSteps(ev){ /* normalise plan payloads: [..] | {steps:[..]} | {items:[..]} */
+  const raw=asArray(ev.data,["steps","items","plan","tasks"]);
+  return raw.map(s=>typeof s==="string"?{title:s,status:"pending"}
+    :{title:s.title||s.text||s.name||s.step||"Step",
+      status:s.status||(s.done||s.completed?"done":s.current?"current":"pending"),
+      note:s.note||s.detail||""});
+}
+function latestPlan(taskId){
+  const evs=state.events[taskId]||[];
+  for(let i=evs.length-1;i>=0;i--) if(evs[i].type==="plan") return planSteps(evs[i]);
+  return null;
+}
+function renderTimeline(){
+  const tl=$("#timeline"), steps=state.activeId?latestPlan(state.activeId):null;
+  if(!steps||!steps.length){tl.innerHTML="";return}
+  tl.innerHTML=steps.map((s,i)=>{
+    const cls=s.status==="done"?"done":s.status==="current"||s.status==="working"?"current"
+             :s.status==="failed"||s.status==="error"?"failed":"";
+    const mark=cls==="done"?"✓":cls==="failed"?"✕":String(i+1);
+    return (i?'<span class="step-link '+(steps[i-1].status==="done"?"done":"")+'"></span>':"")
+      +'<span class="step '+cls+'" title="'+safe(s.title)+'"><span class="step-dot">'+mark
+      +'</span><span class="step-label">'+safe(s.title)+"</span></span>";
+  }).join("");
+}
+function msgHTML(role,text,when,streaming){
+  const who=role==="user"?"You":"Aegis";
+  return '<div class="msg '+role+'"><div class="avatar '+role+'">'+(role==="user"?"🧑":"🛡")+'</div>'
+    +'<div class="msg-body"><div class="msg-who">'+who
+    +(when?'<span class="when">'+esc(fmtTime(when))+"</span>":"")+"</div>"
+    +'<div class="msg-text">'+mdLite(text)+(streaming?'<span class="cursor-blink"></span>':"")+"</div></div></div>";
+}
+function toolCardHTML(ev,idx){
+  const d=ev.data||{}, name=d.name||d.tool||"tool";
+  const status=ev.result!==undefined?(ev.resultError?"fail":"ok"):"running";
+  const sub=pick(d.args||{},"path","command","cmd","query","url")||d.summary||"";
+  return '<div class="card tool '+(ev.open?"open":"")+'" data-ev="'+idx+'">'
+    +'<button class="card-head" data-toggle="'+idx+'"><span class="card-icon">'+toolIcon(name)+"</span>"
+    +'<span class="card-title">'+safe(name)+'</span><span class="card-sub">'+safe(sub)+"</span>"
+    +(status==="running"?'<span class="spin"></span>':"")
+    +'<span class="tool-status '+status+'">'+(status==="running"?"running":status==="ok"?"✓ done":"✕ failed")+"</span>"
+    +'<span class="card-chevron">▶</span></button>'
+    +'<div class="card-body"><div class="lbl">Arguments</div><pre class="code wrap">'+esc(prettyJSON(d.args!==undefined?d.args:d))+"</pre>"
+    +(ev.result!==undefined?'<div class="lbl">Result</div><pre class="code wrap">'+esc(prettyJSON(ev.result))+"</pre>":"")
+    +"</div></div>";
+}
+function planCardHTML(ev){
+  const steps=planSteps(ev);
+  const done=steps.filter(s=>s.status==="done").length;
+  const pct=steps.length?Math.round(done/steps.length*100):0;
+  return '<div class="card plan open"><div class="card-head" style="cursor:default">'
+    +'<span class="card-icon">🗺</span><span class="card-title">Plan</span>'
+    +'<span class="card-sub">'+done+" / "+steps.length+" steps complete</span>"
+    +'<span class="tool-status '+(pct===100?"ok":"running")+'">'+pct+"%</span></div>"
+    +'<div class="card-body"><div class="plan-progress"><div style="width:'+pct+'%"></div></div>'
+    +steps.map(s=>{
+        const cls=s.status==="done"?"done":(s.status==="current"||s.status==="working")?"current":"";
+        return '<div class="check-item '+cls+'"><span class="check-box">'+(cls==="done"?"✓":"")+"</span>"
+          +'<span class="check-text">'+safe(s.title)
+          +(s.note?' <span class="check-note">'+safe(s.note)+"</span>":"")+"</span></div>";
+      }).join("")
+    +"</div></div>";
+}
+function approvalCardHTML(ev,idx){
+  const d=ev.data||{}, name=d.name||d.tool||d.tool_name||"tool";
+  const risk=riskOf(name), resolved=ev.resolved;
+  const args=d.arguments!==undefined?d.arguments:d.args;
+  const sub=pick(args||{},"path","command","cmd","url")||d.summary||d.description||"";
+  return '<div class="card approval '+(resolved?"resolved":"")+'" data-ev="'+idx+'">'
+    +'<div class="card-head"><span class="card-icon">'+(resolved?(resolved==="approved"?"✅":"🚫"):"✋")+"</span>"
+    +'<span class="card-title">'+(resolved?(resolved==="approved"?"Approved":"Rejected"):"Approval needed")+" — "+safe(name)+"</span>"
+    +'<span class="risk-tag '+risk+'">'+risk.toUpperCase()+"</span></div>"
+    +'<div class="card-body">'
+    +(sub?'<div class="lbl">What it will do</div><pre class="code wrap">'+esc(prettyJSON(sub))+"</pre>":"")
+    +(args!==undefined?'<div class="lbl">Arguments</div><pre class="code wrap">'+esc(prettyJSON(args))+"</pre>":"")
+    +(d.diff?'<div class="lbl">Diff</div>'+diffHTML(String(d.diff)):"")
+    +'<div class="approval-actions">'
+    +(resolved
+      ?'<span class="approval-note">'+(resolved==="approved"?"You approved this action. It was recorded in the audit log.":"You rejected this action. The agent was told to find another way.")+"</span>"
+      :'<button class="btn approve" data-approve="'+idx+'">✓ Approve</button>'
+       +'<button class="btn danger reject" data-reject="'+idx+'">✕ Reject</button>'
+       +'<span class="spacer"></span><span class="approval-note">Nothing runs until you decide. Recorded in Audit.</span>')
+    +"</div></div></div>";
+}
+function renderStream(keepScroll){
+  const inner=$("#stream-inner"), scroller=$("#stream");
+  const nearBottom=scroller.scrollHeight-scroller.scrollTop-scroller.clientHeight<160;
+  const evs=state.activeId?(state.events[state.activeId]||[]):[];
+  if(!evs.length){
+    inner.innerHTML='<div class="welcome"><div class="logo-mark"><svg viewBox="0 0 24 24" fill="none"><path d="M12 2.5 20 5.8v6.1c0 5-3.4 8.2-8 9.6-4.6-1.4-8-4.6-8-9.6V5.8L12 2.5Z" fill="rgba(255,255,255,.22)" stroke="#fff" stroke-width="1.7" stroke-linejoin="round"/><path d="m8.6 12.1 2.4 2.4 4.5-4.9" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></div>'
+      +'<h1>What should we <span class="grad">build</span>?</h1>'
+      +"<p>Aegis plans first, asks before it writes or runs shell (depending on mode), "
+      +"and keeps your key and code on this machine. Every action lands in the audit log.</p>"
+      +'<div class="suggest-grid">'
+      +[["🧪 Add tests","Cover the auth module with unit tests and run them"],
+         ["🐛 Fix a bug","Find why token refresh loops and patch it"],
+         ["📝 Explain this codebase","Map the architecture and write a walkthrough"],
+         ["♻️ Refactor safely","Extract the rate limiter, checkpoint before each step"]]
+        .map(s=>'<button class="suggest" data-suggest="'+esc(s[1])+'"><b>'+esc(s[0])+"</b>"+esc(s[1])+"</button>").join("")
+      +"</div></div>";
+    $$("[data-suggest]",inner).forEach(b=>b.addEventListener("click",()=>{
+      $("#composer").value=b.dataset.suggest; $("#composer").focus(); autoGrow();
+    }));
+    return;
+  }
+  inner.innerHTML=evs.map((ev,idx)=>{
+    switch(ev.type){
+      case "user":  return msgHTML("user",ev.data.text||ev.data,ev.at,false);
+      case "token": return msgHTML("agent",ev.data.text||"",ev.at,!!ev.streaming);
+      case "thinking": return '<div class="msg agent"><div class="avatar agent">🛡</div><div class="msg-body"><div class="thinking"><span></span><span></span><span></span></div></div></div>';
+      case "tool_call": return toolCardHTML(ev,idx);
+      case "plan": return planCardHTML(ev);
+      case "approval_needed": return approvalCardHTML(ev,idx);
+      case "error": return '<div class="strip error">⛔ <span><b>Error:</b> '+safe(ev.data.message||ev.data)+"</span></div>";
+      case "done": return '<div class="strip done">✅ <span>'+safe(ev.data.summary||ev.data.message||"Task complete.")+"</span></div>";
+      case "usage": {
+        const d=ev.data||{};
+        return '<div class="strip usage">◈ usage&nbsp; <b>'+fmtNum(pick(d,"total_tokens","tokens")||((d.input_tokens||0)+(d.output_tokens||0)))
+          +" tokens</b>&nbsp;·&nbsp;"+fmtNum(d.input_tokens||d.prompt_tokens||0)+" in / "
+          +fmtNum(d.output_tokens||d.completion_tokens||0)+" out&nbsp;·&nbsp;<b>"+fmtUSD(d.cost_usd||d.cost||0)+"</b></div>";
+      }
+      case "status": return ev.data&&ev.data.message
+        ? '<div class="strip usage">◌ '+safe(ev.data.message)+"</div>" : "";
+      default: return "";
+    }
+  }).join("");
+  /* wire collapsibles + approvals */
+  $$("[data-toggle]",inner).forEach(h=>h.addEventListener("click",()=>{
+    const ev=evs[Number(h.dataset.toggle)]; ev.open=!ev.open;
+    h.closest(".card").classList.toggle("open",ev.open);
+  }));
+  $$("[data-approve]",inner).forEach(b=>b.addEventListener("click",()=>resolveApproval(Number(b.dataset.approve),true)));
+  $$("[data-reject]",inner).forEach(b=>b.addEventListener("click",()=>resolveApproval(Number(b.dataset.reject),false)));
+  if(keepScroll||nearBottom) scroller.scrollTop=scroller.scrollHeight;
+}
+
+/* ---------------- event intake (SSE + demo share this) ---------------- */
+function pushEvent(taskId,ev){
+  (state.events[taskId]=state.events[taskId]||[]).push(ev);
+  if(String(taskId)===String(state.activeId))
+    scheduleRender("stream",()=>renderStream());
+  return ev;
+}
+function handleEvent(taskId,type,data){
+  const evs=state.events[taskId]=state.events[taskId]||[];
+  data=(data&&typeof data==="object")?data:{text:String(data==null?"":data),message:String(data==null?"":data)};
+  switch(type){
+    case "token": {
+      const text=data.text||data.token||data.content||"";
+      let live=evs[state.streaming[taskId]];
+      if(!live||live.type!=="token"||!live.streaming){
+        live=pushEvent(taskId,{type:"token",data:{text:""},streaming:true,at:Date.now()});
+        state.streaming[taskId]=evs.indexOf(live);
+      }
+      live.data.text+=text;
+      if(String(taskId)===String(state.activeId))
+        scheduleRender("stream",()=>renderStream());
+      break;
+    }
+    case "tool_call": {
+      finishStreaming(taskId);
+      const card=pushEvent(taskId,{type:"tool_call",data,at:Date.now(),
+        id:data.id||data.tool_call_id||("tc-"+evs.length)});
+      state.toolCards[taskId+":"+card.id]=card;
+      state.toolCards[taskId+":last"]=card;
+      addAudit("tool",(data.name||data.tool||"tool")+" — "+(pick(data.args||{},"path","command","cmd","query")||""));
+      if(riskOf(data.name||data.tool)==="shell")
+        addTerminal("$ "+(pick(data.args||{},"command","cmd")||data.name||"shell"),"cmd");
+      break;
+    }
+    case "tool_result": {
+      const id=data.tool_call_id||data.id;
+      /* O(1) card lookup (was a full reverse scan per result). */
+      const card=(id&&state.toolCards[taskId+":"+id])
+              || state.toolCards[taskId+":last"]
+              || [...evs].reverse().find(e=>e.type==="tool_call");
+      const result=data.result!==undefined?data.result:(data.output!==undefined?data.output:data);
+      if(card){card.result=result;card.resultError=!!(data.error||data.is_error);}
+      if(typeof result==="string"&&result) addTerminal(result,data.error?"err":"");
+      if(String(taskId)===String(state.activeId))
+        scheduleRender("stream",()=>renderStream());
+      break;
+    }
+    case "approval_needed":
+      finishStreaming(taskId);
+      pushEvent(taskId,{type:"approval_needed",data,at:Date.now(),
+        id:data.tool_call_id||data.id||("ap-"+evs.length)});
+      setTaskStatus(taskId,"waiting");
+      toast("✋ Approval needed — the agent is waiting for you.","warn");
+      break;
+    case "plan":
+      finishStreaming(taskId);
+      pushEvent(taskId,{type:"plan",data,at:Date.now()});
+      if(String(taskId)===String(state.activeId)) renderTimeline();
+      break;
+    case "usage":
+      applyUsage(data);
+      pushEvent(taskId,{type:"usage",data,at:Date.now()});
+      break;
+    case "done":
+      finishStreaming(taskId);
+      pushEvent(taskId,{type:"done",data,at:Date.now()});
+      setTaskStatus(taskId,"done");
+      addAudit("sys","Task finished"+(data.summary?": "+data.summary:""));
+      refreshArtifactsFromEvents(taskId);
+      break;
+    case "error":
+      finishStreaming(taskId);
+      pushEvent(taskId,{type:"error",data,at:Date.now()});
+      setTaskStatus(taskId,"error");
+      addAudit("block","Error: "+(data.message||"unknown"));
+      break;
+    case "status": {
+      const st=data.status||data.state;
+      if(st&&STATUS_LABEL[st]) setTaskStatus(taskId,st);
+      if(data.message) pushEvent(taskId,{type:"status",data,at:Date.now()});
+      break;
+    }
+    default:
+      if(data.message||data.text) pushEvent(taskId,{type:"status",data,at:Date.now()});
+  }
+}
+function finishStreaming(taskId){
+  const evs=state.events[taskId]||[], live=evs[state.streaming[taskId]];
+  if(live) live.streaming=false;
+  delete state.streaming[taskId];
+}
+async function resolveApproval(idx,approved){
+  const taskId=state.activeId, ev=(state.events[taskId]||[])[idx];
+  if(!ev||ev.resolved) return;
+  ev.resolved=approved?"approved":"rejected";
+  addAudit(approved?"approve":"reject",
+    (approved?"Approved ":"Rejected ")+(ev.data.name||ev.data.tool||"tool")+" — "
+    +(pick(ev.data.args||{},"path","command","cmd")||""));
+  setTaskStatus(taskId,"working");
+  renderStream(true);
+  if(state.online){
+    try{ await api("/api/tasks/"+encodeURIComponent(taskId)+"/approve",
+      {method:"POST",body:{approved,request_id:ev.data.request_id,
+                           tool_call_id:ev.id}}); }
+    catch(e){ toast("Could not send approval: "+e.message,"err"); }
+  }else if(ev.onResolve){ ev.onResolve(approved); }   /* offline demo continuation */
+}
+
+/* ---------------- editor: file tree ---------------- */
+const FILE_ICON={py:"🐍",js:"🟨",ts:"🔷",json:"🧾",md:"📝",html:"🌐",css:"🎨",toml:"⚙️",
+  yaml:"⚙️",yml:"⚙️",sh:"⌨️",txt:"📄",lock:"🔒",env:"🔒",rs:"🦀",go:"🐹",c:"©️",cpp:"©️"};
+function fileIcon(name){
+  if(name.startsWith(".env")) return "🔒";
+  const ext=(name.split(".").pop()||"").toLowerCase();
+  return FILE_ICON[ext]||"📄";
+}
+function normaliseTree(node,path){
+  /* Accept {name,path,type,children} | {tree:[...]} | ["a/b.py",...] */
+  if(Array.isArray(node)){
+    if(node.length&&typeof node[0]==="string"){ /* flat path list -> nest it */
+      const root={name:"",type:"dir",children:[]};
+      for(const p of node){
+        let cur=root; const parts=String(p).split("/").filter(Boolean);
+        parts.forEach((part,i)=>{
+          let next=cur.children.find(c=>c.name===part);
+          if(!next){next={name:part,path:parts.slice(0,i+1).join("/"),
+            type:i===parts.length-1?"file":"dir",children:[]};cur.children.push(next);}
+          cur=next;
+        });
+      }
+      return root.children;
+    }
+    return node.map(n=>normaliseTree(n,path)).flat();
+  }
+  if(node&&typeof node==="object"){
+    if(node.tree) return normaliseTree(node.tree,path);
+    if(node.files&&!node.name) return normaliseTree(node.files,path);
+    const name=node.name||String(node.path||"").split("/").pop()||"";
+    const p=node.path||(path?path+"/"+name:name);
+    const kids=node.children?normaliseTree(node.children,p):[];
+    return [{name,path:p,type:node.type||(kids.length?"dir":"file"),
+             children:kids,loaded:node.children!==undefined,
+             modified:node.modified,added:node.added}];
+  }
+  return [];
+}
+function treeHTML(nodes,depth){
+  return nodes.map(n=>{
+    if(n.type==="dir"||(n.children&&n.children.length)){
+      if(n.open===undefined) n.open=depth<1;
+      const open=n.open;
+      return '<button class="tree-item" data-dir="'+esc(n.path)+'"><span class="chev '+(open?"open":"")+'">▶</span>'
+        +'<span class="ficon">'+(open?"📂":"📁")+"</span>"+safe(n.name)+"</button>"
+        +'<div class="tree-children '+(open?"":"closed")+'">'+treeHTML(n.children||[],depth+1)+"</div>";
+    }
+    return '<button class="tree-item '+(state.openFile===n.path?"selected":"")+'" data-file="'+esc(n.path)+'">'
+      +'<span class="chev"></span><span class="ficon">'+fileIcon(n.name)+"</span>"+safe(n.name)
+      +(n.added?'<span class="added">NEW</span>':n.modified?'<span class="dirty" title="Modified by agent"></span>':"")
+      +"</button>";
+  }).join("");
+}
+function renderTree(){
+  const el=$("#file-tree");
+  $("#tree-root").textContent=$("#workspace-input").value||"workspace";
+  if(!state.files||!state.files.length){
+    el.innerHTML='<div class="empty-note" style="margin:8px">No files loaded.<br>Check the workspace path, then ↻.</div>';
+    return;
+  }
+  el.innerHTML=treeHTML(state.files,0);
+  $$("[data-dir]",el).forEach(b=>b.addEventListener("click",async()=>{
+    /* Lazy-load one directory level on first expand: the tree API
+       returns a single level, so deep repos cost O(level), not O(repo). */
+    const node=findTreeNode(state.files,b.dataset.dir);
+    if(!node){ const kids=b.nextElementSibling;
+      if(kids) kids.classList.toggle("closed"); return; }
+    node.open=!node.open;
+    if(node.open&&!node.loaded&&state.online){
+      try{
+        const root=$("#workspace-input").value.trim();
+        const data=await api("/api/files?root="+encodeURIComponent(root)
+          +"&path="+encodeURIComponent(node.path)+"&limit=1000");
+        node.children=normaliseTree(data,node.path);
+        node.loaded=true;
+        if(data.truncated) toast("Showing first 1000 entries in "+node.path,"warn");
+      }catch(e){ toast("Could not load "+node.path+": "+e.message,"err"); }
+    }
+    renderTree();
+  }));
+  $$("[data-file]",el).forEach(b=>b.addEventListener("click",()=>openFile(b.dataset.file)));
+}
+function findTreeNode(nodes,path){
+  for(const n of nodes||[]){
+    if(n.path===path) return n;
+    const hit=findTreeNode(n.children,path);
+    if(hit) return hit;
+  }
+  return null;
+}
+async function refreshFiles(){
+  const root=$("#workspace-input").value.trim();
+  if(state.online){
+    try{
+      const data=await api("/api/files?root="+encodeURIComponent(root)+"&limit=1000");
+      state.files=normaliseTree(data,root);
+      if(data.truncated) toast("Showing first 1000 entries in workspace root","warn");
+    }catch(e){ toast("Could not load file tree: "+e.message,"err"); }
+  }
+  renderTree();
+}
+
+/* ---------------- editor: syntax highlight + diff ---------------- */
+const KEYWORDS=new Set(("def class return if elif else for while import from as with try except finally "
+  +"raise lambda yield async await pass break continue and or not in is None True False self "
+  +"function const let var new return if else for while switch case break continue typeof "
+  +"interface type enum struct impl fn pub mut match use mod trait public private static void "
+  +"int float double char bool string package go defer chan select").split(/\s+/));
+function highlightLine(line){
+  /* Single-pass tokenizer: comments / strings / numbers / words. */
+  const re=/(#[^\n]*|\/\/[^\n]*|\/\*[\s\S]*?\*\/)|("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`)|(@[A-Za-z_][\w.]*)|\b(\d[\d_]*(?:\.\d+)?)\b|([A-Za-z_][\w]*)/g;
+  let out="",last=0,m;
+  while((m=re.exec(line))){
+    out+=esc(line.slice(last,m.index));
+    if(m[1]) out+='<span class="tok-com">'+esc(m[1])+"</span>";
+    else if(m[2]) out+='<span class="tok-str">'+esc(redact(m[2]))+"</span>";
+    else if(m[3]) out+='<span class="tok-dec">'+esc(m[3])+"</span>";
+    else if(m[4]) out+='<span class="tok-num">'+esc(m[4])+"</span>";
+    else if(m[5]){
+      const w=m[5], rest=line.slice(re.lastIndex);
+      if(KEYWORDS.has(w)) out+='<span class="tok-kw">'+esc(w)+"</span>";
+      else if(/^\s*\(/.test(rest)) out+='<span class="tok-fn">'+esc(w)+"</span>";
+      else if(/^[A-Z]/.test(w)) out+='<span class="tok-type">'+esc(w)+"</span>";
+      else out+=esc(w);
+    }
+    last=re.lastIndex;
+  }
+  return out+esc(line.slice(last));
+}
+function isDiff(text){return /^(diff --git|--- |\+\+\+ |@@ )/m.test(text||"")}
+function diffHTML(text){
+  const rows=String(text).split("\n").map((line,i)=>{
+    const cls=line.startsWith("+")&&!line.startsWith("+++")?"diff-add"
+             :line.startsWith("-")&&!line.startsWith("---")?"diff-del"
+             :line.startsWith("@@")?"diff-hunk":"";
+    return '<tr class="'+cls+'"><td class="ln">'+(i+1)+'</td><td class="src">'+esc(redact(line))+"</td></tr>";
+  }).join("");
+  return '<div class="code-view" style="border:1px solid var(--border);border-radius:9px;max-height:340px">'
+    +'<table class="code-table">'+rows+"</table></div>";
+}
+function renderFile(){
+  $("#file-path").textContent=state.openFile||"Select a file";
+  $("#file-tabs").innerHTML=state.openTabs.map(p=>
+    '<button class="file-tab '+(p===state.openFile?"active":"")+'" data-tab-file="'+esc(p)+'">'
+    +fileIcon(p.split("/").pop())+" "+safe(p.split("/").pop())+"</button>").join("");
+  $$("[data-tab-file]").forEach(b=>b.addEventListener("click",()=>openFile(b.dataset.tabFile)));
+  $$("#view-seg button").forEach(b=>b.classList.toggle("active",b.dataset.view===state.fileView));
+  const view=$("#code-view");
+  if(!state.openFile){
+    view.innerHTML='<div class="empty-note" style="margin:16px">Pick a file from the tree.<br>Agent edits appear here with a diff view.</div>';
+    return;
+  }
+  const text=state.fileContent||"";
+  const allLines=text.split("\n");
+  /* Highlighting 10k lines in one innerHTML janks; cap + expand. */
+  const lines=state.fileShowAll?allLines:allLines.slice(0,2000);
+  const diffMode=state.fileView==="diff";
+  view.innerHTML='<table class="code-table">'+lines.map((line,i)=>{
+    let cls="",src;
+    if(diffMode){
+      cls=line.startsWith("+")&&!line.startsWith("+++")?"diff-add"
+         :line.startsWith("-")&&!line.startsWith("---")?"diff-del"
+         :line.startsWith("@@")?"diff-hunk":"";
+      src=esc(redact(line));
+    }else src=highlightLine(redact(line));
+    return '<tr class="'+cls+'"><td class="ln">'+(i+1)+'</td><td class="src">'+(src||" ")+"</td></tr>";
+  }).join("")+"</table>"
+    +(lines.length<allLines.length
+      ? '<button class="btn small ghost" id="btn-show-all-lines" style="margin:8px">Show all '
+        +allLines.length+' lines</button>' : "");
+  const showAll=$("#btn-show-all-lines",view);
+  if(showAll) showAll.addEventListener("click",()=>{
+    state.fileShowAll=true; renderFile(); });
+}
+async function openFile(path){
+  state.openFile=path; state.fileShowAll=false;
+  if(!state.openTabs.includes(path)) state.openTabs.push(path);
+  switchTab("editor");
+  if(state.online){
+    try{
+      const root=$("#workspace-input").value.trim();
+      const data=await api("/api/file?path="+encodeURIComponent(path)
+        +(root?"&root="+encodeURIComponent(root):""));
+      state.fileContent=typeof data==="string"?data:(data.content!==undefined?data.content:prettyJSON(data));
+    }catch(e){ state.fileContent="# Could not read "+path+"\n# "+e.message; }
+  }else{
+    state.fileContent=DEMO_FILES[path]!==undefined?DEMO_FILES[path]
+      :"# "+path+"\n# (offline demo — connect the backend to read real files)\n";
+  }
+  state.fileView=isDiff(state.fileContent)?"diff":"code";
+  renderTree(); renderFile();
+}
+
+/* ---------------- terminal / artifacts / audit ---------------- */
+function addTerminal(text,cls){
+  for(const line of String(text).split("\n"))
+    state.terminal.push({text:redact(line),cls:cls||""});
+  if(state.terminal.length>600) state.terminal=state.terminal.slice(-600);
+  scheduleRender("terminal",renderTerminal);
+}
+function renderTerminal(){
+  const el=$("#terminal");
+  el.innerHTML=state.terminal.length
+    ? state.terminal.map(l=>'<div class="'+cls(l.cls)+'">'+esc(l.text)+"</div>").join("")
+    : '<span class="dim">No shell output yet. Commands the agent runs (with your approval, per mode) appear here.</span>';
+  el.scrollTop=el.scrollHeight;
+}
+const ART_ICON={plan:"🗺",walkthrough:"📝",file:"📄",diff:"±",report:"📊",image:"🖼"};
+function renderArtifacts(){
+  const el=$("#artifact-list");
+  const badge=$("#artifact-badge");
+  badge.style.display=state.artifacts.length?"":"none";
+  badge.textContent=state.artifacts.length;
+  el.innerHTML=state.artifacts.length?state.artifacts.map((a,i)=>
+    '<button class="artifact" data-artifact="'+i+'"><span class="a-icon">'+(ART_ICON[a.kind]||"✦")+"</span>"
+    +'<span class="a-main"><span class="a-name">'+safe(a.name)+'</span>'
+    +'<span class="a-desc" style="display:block">'+safe(a.desc||"")+"</span>"
+    +'<span class="a-meta" style="display:block">'+safe(a.meta||"")+"</span></span>"
+    +'<span style="color:var(--faint)">→</span></button>').join("")
+    :'<div class="empty-note">No artifacts yet.<br>Plans, walkthroughs and files the agent produces land here.</div>';
+  $$("[data-artifact]",el).forEach(b=>b.addEventListener("click",()=>{
+    const a=state.artifacts[Number(b.dataset.artifact)];
+    if(a.path) openFile(a.path);
+    else if(a.content){ state.openFile=a.name; state.fileContent=a.content;
+      if(!state.openTabs.includes(a.name)) state.openTabs.push(a.name);
+      state.fileView=isDiff(a.content)?"diff":"code"; switchTab("editor"); renderFile(); }
+  }));
+}
+function refreshArtifactsFromEvents(taskId){
+  const evs=state.events[taskId]||[];
+  for(const ev of evs){
+    if(ev.type!=="tool_call") continue;
+    const name=ev.data.name||ev.data.tool||"";
+    const path=pick(ev.data.args||{},"path");
+    if(path&&/write|edit|create/.test(name)&&!state.artifacts.some(a=>a.path===path))
+      state.artifacts.unshift({kind:"file",name:path.split("/").pop(),path,
+        desc:"Produced by "+name,meta:path+" · "+fmtTime(Date.now())});
+  }
+  renderArtifacts();
+}
+function addAudit(kind,text,at){
+  state.audit.unshift({kind,text:redact(text),at:at||Date.now()});
+  if(state.audit.length>300) state.audit.length=300;
+  scheduleRender("audit",renderAudit);
+}
+function renderAudit(){
+  const el=$("#audit-list");
+  el.innerHTML=state.audit.length?state.audit.map(a=>
+    '<div class="audit-row"><span class="audit-time">'+esc(fmtTime(a.at))+"</span>"
+    +'<span class="audit-kind '+cls(a.kind)+'">'+esc(a.kind)+"</span>"
+    +'<span class="audit-text">'+safe(a.text).replace(/•••/g,'<span class="redacted">•••</span>')+"</span></div>").join("")
+    :'<div class="empty-note">Audit log is empty.</div>';
+}
+async function refreshAudit(){
+  if(state.online){
+    try{
+      const data=await api("/api/audit");
+      const rows=asArray(data,["entries","audit","log","items"]);
+      if(rows.length) state.audit=rows.map(r=>({
+        kind:(r.kind||r.type||r.action||"sys").toLowerCase().replace(/[^a-z]/g,"")||"sys",
+        text:r.message||r.text||r.detail||prettyJSON(r),
+        at:r.at||r.ts||r.timestamp||r.created_at,
+      })).reverse();
+    }catch(e){ /* keep local entries */ }
+  }
+  renderAudit();
+}
+
+/* ================================================================
+   Built-in demo session (backend unreachable → screenshot-alive)
+   ================================================================ */
+const DEMO_FILES={
+"src/rate_limit.py":
+`"""Token-bucket rate limiter for the API gateway.
+
+Per-key buckets live in memory; swap BucketStore for Redis
+when running more than one gateway replica.
+"""
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass, field
+
+
+@dataclass
+class Bucket:
+    tokens: float
+    updated_at: float = field(default_factory=time.monotonic)
+
+
+class RateLimiter:
+    """Allow \`rate\` requests/second per key, bursting to \`burst\`."""
+
+    def __init__(self, rate: float = 20.0, burst: int = 40) -> None:
+        self.rate = rate
+        self.burst = burst
+        self._buckets: dict[str, Bucket] = {}
+
+    def allow(self, key: str) -> tuple[bool, float]:
+        """Return (allowed, retry_after_seconds)."""
+        now = time.monotonic()
+        bucket = self._buckets.setdefault(key, Bucket(tokens=self.burst))
+        elapsed = now - bucket.updated_at
+        bucket.tokens = min(self.burst, bucket.tokens + elapsed * self.rate)
+        bucket.updated_at = now
+        if bucket.tokens >= 1.0:
+            bucket.tokens -= 1.0
+            return True, 0.0
+        return False, (1.0 - bucket.tokens) / self.rate
+`,
+"src/gateway.py":
+`"""API gateway entry point."""
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
+
+from .rate_limit import RateLimiter
+
+app = FastAPI(title="api-gateway")
+limiter = RateLimiter(rate=20.0, burst=40)
+
+
+@app.middleware("http")
+async def rate_limit(request: Request, call_next):
+    key = request.headers.get("x-api-key", request.client.host)
+    allowed, retry_after = limiter.allow(key)
+    if not allowed:
+        return JSONResponse(
+            {"error": "rate_limited", "retry_after": round(retry_after, 2)},
+            status_code=429,
+            headers={"Retry-After": str(int(retry_after) + 1)},
+        )
+    return await call_next(request)
+
+
+@app.get("/health")
+async def health():
+    return {"ok": True}
+`,
+"tests/test_rate_limit.py":
+`from src.rate_limit import RateLimiter
+
+
+def test_burst_then_block():
+    limiter = RateLimiter(rate=1.0, burst=3)
+    assert [limiter.allow("k")[0] for _ in range(3)] == [True, True, True]
+    allowed, retry_after = limiter.allow("k")
+    assert allowed is False
+    assert 0 < retry_after <= 1.0
+
+
+def test_keys_are_isolated():
+    limiter = RateLimiter(rate=1.0, burst=1)
+    assert limiter.allow("a")[0] is True
+    assert limiter.allow("b")[0] is True
+    assert limiter.allow("a")[0] is False
+`,
+"src/auth.py":
+`"""API-key authentication. Keys are compared in constant time."""
+import hashlib
+import hmac
+import os
+
+
+def _digest(key: str) -> bytes:
+    return hashlib.sha256(key.encode()).digest()
+
+
+def verify_key(presented: str) -> bool:
+    expected = os.environ.get("GATEWAY_API_KEY", "")
+    if not expected or not presented:
+        return False
+    return hmac.compare_digest(_digest(presented), _digest(expected))
+`,
+"README.md":
+`# api-gateway
+
+FastAPI gateway with per-key rate limiting (token bucket, 20 req/s,
+burst 40) and constant-time API-key auth.
+
+## Run
+
+    uvicorn src.gateway:app --reload
+
+## Test
+
+    pytest -q
+`,
+"pyproject.toml":
+`[project]
+name = "api-gateway"
+version = "0.3.0"
+requires-python = ">=3.11"
+dependencies = ["fastapi>=0.110", "uvicorn>=0.29"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+`,
+"changes.diff":
+`diff --git a/src/gateway.py b/src/gateway.py
+--- a/src/gateway.py
++++ b/src/gateway.py
+@@ -4,10 +4,24 @@ from fastapi.responses import JSONResponse
++from .rate_limit import RateLimiter
++
+ app = FastAPI(title="api-gateway")
++limiter = RateLimiter(rate=20.0, burst=40)
++
++
++@app.middleware("http")
++async def rate_limit(request: Request, call_next):
++    key = request.headers.get("x-api-key", request.client.host)
++    allowed, retry_after = limiter.allow(key)
++    if not allowed:
++        return JSONResponse(
++            {"error": "rate_limited", "retry_after": round(retry_after, 2)},
++            status_code=429,
++            headers={"Retry-After": str(int(retry_after) + 1)},
++        )
++    return await call_next(request)
+ 
+ 
+ @app.get("/health")
+`,
+"plan.md":
+`# Plan — per-key rate limiting
+
+1. Survey the gateway entry point and existing middleware.
+2. Add a token-bucket limiter (20 req/s, burst 40, per API key).
+3. Wire it as middleware; return 429 + Retry-After when limited.
+4. Unit-test burst, refill and per-key isolation.
+5. Run the full suite; update the README.
+`,
+"walkthrough.md":
+`# Walkthrough — rate limiting shipped
+
+- New \`src/rate_limit.py\`: in-memory token bucket, monotonic clock,
+  no external dependencies. Swap the store for Redis to scale out.
+- \`src/gateway.py\`: middleware keyed by x-api-key (falls back to
+  client IP), 429 with Retry-After when the bucket is empty.
+- Tests: burst-then-block and key isolation, both green.
+- Checkpoint taken before the first write — Undo restores it.
+`,
+};
+function loadDemoState(){
+  state.demo=true; state.online=false;
+  $("#offline-banner").classList.add("show");
+  const now=Date.now();
+  state.config.api_key_masked="sk-••••••••••••4f2a";
+  state.tasks=[
+    {id:"demo-1",title:"Add per-key rate limiting to the gateway",status:"done",
+     workspace:"~/projects/api-gateway",model:"gpt-5.2",mode:"approve-writes",updated_at:now-4*60000},
+    {id:"demo-2",title:"Audit auth module for timing leaks",status:"waiting",
+     workspace:"~/projects/api-gateway",model:"claude-sonnet-4-5",mode:"approve-shell",updated_at:now-18*60000},
+    {id:"demo-3",title:"Migrate config loader to pydantic-settings",status:"planning",
+     workspace:"~/projects/api-gateway",model:"gpt-5.2-mini",mode:"plan",updated_at:now-52*60000},
+    {id:"demo-4",title:"Explain the request lifecycle",status:"done",
+     workspace:"~/projects/api-gateway",model:"gpt-5.2",mode:"plan",updated_at:now-26*3600000},
+  ];
+  state.events["demo-1"]=[
+    {type:"user",at:now-14*60000,data:{text:"Add per-key rate limiting to the gateway — 20 req/s with a burst of 40, 429 + Retry-After when limited. Add tests."}},
+    {type:"plan",at:now-13*60000,data:{steps:[
+      {title:"Survey gateway entry point & middleware",status:"done"},
+      {title:"Add token-bucket limiter (src/rate_limit.py)",status:"done"},
+      {title:"Wire middleware, return 429 + Retry-After",status:"done"},
+      {title:"Unit tests: burst, refill, key isolation",status:"done"},
+      {title:"Run full suite, update README",status:"done"}]}},
+    {type:"token",at:now-13*60000,data:{text:"I'll add a dependency-free **token bucket** keyed by API key. First, a look at the current gateway:"}},
+    {type:"tool_call",id:"d1",open:false,data:{name:"read_file",args:{path:"src/gateway.py"}},
+     result:"from fastapi import FastAPI, Request\napp = FastAPI(title=\"api-gateway\")\n\n@app.get(\"/health\")\nasync def health():\n    return {\"ok\": True}\n… (41 lines)"},
+    {type:"token",at:now-11*60000,data:{text:"No middleware yet — clean slate. Creating the limiter now. A checkpoint is taken before the first write, so **Undo** can roll this back."}},
+    {type:"approval_needed",id:"d2",resolved:"approved",data:{name:"write_file",
+      args:{path:"src/rate_limit.py",bytes:1184},
+      diff:"@@ new file src/rate_limit.py @@\n+class RateLimiter:\n+    \"\"\"Allow `rate` requests/second per key, bursting to `burst`.\"\"\"\n+\n+    def allow(self, key: str) -> tuple[bool, float]:\n+        ..."}},
+    {type:"tool_call",id:"d3",open:true,data:{name:"write_file",args:{path:"src/rate_limit.py"}},
+     result:"✓ wrote src/rate_limit.py (1,184 bytes) · checkpoint cp-7f3a created"},
+    {type:"tool_call",id:"d4",open:false,data:{name:"edit_file",args:{path:"src/gateway.py",hunks:2}},
+     result:"✓ patched src/gateway.py (+18 −0) · see changes.diff"},
+    {type:"tool_call",id:"d5",open:false,data:{name:"write_file",args:{path:"tests/test_rate_limit.py"}},
+     result:"✓ wrote tests/test_rate_limit.py (512 bytes)"},
+    {type:"approval_needed",id:"d6",resolved:"approved",data:{name:"run_shell",
+      args:{command:"pytest -q"}}},
+    {type:"tool_call",id:"d7",open:true,data:{name:"run_shell",args:{command:"pytest -q"}},
+     result:"......  [100%]\n6 passed in 0.42s"},
+    {type:"token",at:now-5*60000,data:{text:"All green. **Rate limiting is live**: 20 req/s per API key, burst 40, `429` with `Retry-After` when the bucket empties. The walkthrough and diff are in **Artifacts**; the limiter is open in the editor. Note the store is in-memory — swap it for Redis before running multiple replicas."}},
+    {type:"usage",data:{input_tokens:48210,output_tokens:9140,total_tokens:57350,cost_usd:0.1517}},
+    {type:"done",at:now-4*60000,data:{summary:"Task complete in 10m 12s · 3 files changed · 6 tests passing · checkpoint cp-7f3a available for Undo."}},
+  ];
+  state.events["demo-2"]=[
+    {type:"user",at:now-20*60000,data:{text:"Audit the auth module for timing leaks and weak comparisons."}},
+    {type:"token",at:now-19*60000,data:{text:"`verify_key` already uses `hmac.compare_digest` on SHA-256 digests — good. I'd like to run a quick timing probe to confirm there's no early-exit path:"}},
+    {type:"approval_needed",id:"d8",data:{name:"run_shell",
+      args:{command:"python -m tools.timing_probe --samples 2000 src/auth.py"}}},
+  ];
+  state.events["demo-3"]=[
+    {type:"user",at:now-52*60000,data:{text:"Plan a migration of the config loader to pydantic-settings. Don't change anything yet."}},
+    {type:"plan",data:{steps:[
+      {title:"Inventory current config reads (env, files, defaults)",status:"done"},
+      {title:"Draft Settings model + validators",status:"current"},
+      {title:"Migration steps & rollback notes",status:"pending"}]}},
+  ];
+  state.events["demo-4"]=[
+    {type:"user",at:now-26*3600000,data:{text:"Explain the request lifecycle in this codebase."}},
+    {type:"token",at:now-26*3600000,data:{text:"Requests hit the **gateway middleware** first (auth, then rate limiting), route to a handler, and every response is logged with a request id. Full map is in the walkthrough artifact."}},
+    {type:"done",data:{summary:"Read-only task — no files changed."}},
+  ];
+  state.activeId="demo-1"; state.newTaskPending=false;
+  state.usage={in:412380,out:68920,cost:3.12};
+  state.files=normaliseTree([
+    {name:"src",type:"dir",children:[
+      {name:"gateway.py",path:"src/gateway.py",type:"file",modified:true},
+      {name:"rate_limit.py",path:"src/rate_limit.py",type:"file",added:true},
+      {name:"auth.py",path:"src/auth.py",type:"file"}]},
+    {name:"tests",type:"dir",children:[
+      {name:"test_rate_limit.py",path:"tests/test_rate_limit.py",type:"file",added:true},
+      {name:"test_auth.py",path:"tests/test_auth.py",type:"file"}]},
+    {name:"changes.diff",path:"changes.diff",type:"file",added:true},
+    {name:"plan.md",path:"plan.md",type:"file"},
+    {name:"walkthrough.md",path:"walkthrough.md",type:"file"},
+    {name:"pyproject.toml",path:"pyproject.toml",type:"file"},
+    {name:"README.md",path:"README.md",type:"file",modified:true},
+    {name:".env",path:".env",type:"file"},
+  ]);
+  state.artifacts=[
+    {kind:"walkthrough",name:"walkthrough.md",path:"walkthrough.md",
+     desc:"What changed, why, and how to roll back",meta:"produced by task demo-1 · just now"},
+    {kind:"diff",name:"changes.diff",path:"changes.diff",
+     desc:"Gateway middleware wiring (+18 −0)",meta:"src/gateway.py · checkpoint cp-7f3a"},
+    {kind:"file",name:"src/rate_limit.py",path:"src/rate_limit.py",
+     desc:"Token-bucket limiter, zero dependencies",meta:"1,184 bytes · new file"},
+    {kind:"plan",name:"plan.md",path:"plan.md",
+     desc:"Approved plan for the rate-limiting task",meta:"5 steps · all complete"},
+  ];
+  state.terminal=[
+    {text:"pytest -q",cls:"cmd"},
+    {text:"......  [100%]",cls:""},
+    {text:"6 passed in 0.42s",cls:"ok"},
+    {text:"uvicorn src.gateway:app --port 8000",cls:"cmd"},
+    {text:"INFO:     Uvicorn running on http://127.0.0.1:8000",cls:"dim"},
+    {text:'127.0.0.1 - "GET /health HTTP/1.1" 200 OK',cls:"dim"},
+    {text:'127.0.0.1 - "GET /items HTTP/1.1" 429 Too Many Requests (bucket empty, Retry-After: 1)',cls:"warn"},
+  ];
+  state.audit=[
+    {kind:"sys",at:now-4*60000,text:"Task demo-1 finished · 57,350 tokens · $0.15 · checkpoint cp-7f3a retained"},
+    {kind:"tool",at:now-6*60000,text:"run_shell — pytest -q → exit 0 (6 passed)"},
+    {kind:"approve",at:now-6*60000,text:"Approved run_shell — pytest -q"},
+    {kind:"tool",at:now-8*60000,text:"write_file — tests/test_rate_limit.py"},
+    {kind:"tool",at:now-9*60000,text:"edit_file — src/gateway.py (+18 −0)"},
+    {kind:"approve",at:now-10*60000,text:"Approved write_file — src/rate_limit.py"},
+    {kind:"block",at:now-11*60000,text:"Blocked read_file — .env (secret denylist) · value redacted as •••"},
+    {kind:"net",at:now-12*60000,text:"POST https://api.openai.com/v1/chat/completions · key ••• · 200 · 1.9s"},
+    {kind:"sys",at:now-13*60000,text:"Checkpoint cp-7f3a created before first write"},
+    {kind:"sys",at:now-14*60000,text:"Task demo-1 created · mode approve_writes · workspace ~/projects/api-gateway"},
+  ];
+  state.checkpoints=[
+    {id:"cp-7f3a",label:"Before first write (rate limiting)",at:now-13*60000},
+    {id:"cp-51bc",label:"Before gateway middleware edit",at:now-9*60000},
+    {id:"cp-9e02",label:"Task start",at:now-14*60000},
+  ];
+}
+
+/* Simulated mock run for offline mode — streams, asks, completes. */
+function runOfflineDemo(prompt){
+  const id="demo-"+Date.now();
+  const title=(prompt||"Mock demo task").slice(0,64);
+  state.tasks.unshift({id,title,status:"planning",
+    workspace:$("#workspace-input").value,model:$("#model-select").value||state.config.model,
+    mode:state.mode,updated_at:Date.now()});
+  state.events[id]=[{type:"user",at:Date.now(),data:{text:prompt||"Run the mock demo task."}}];
+  selectTask(id);
+  const wait=ms=>new Promise(r=>setTimeout(r,ms));
+  (async()=>{
+    await wait(450);
+    handleEvent(id,"plan",{steps:[
+      {title:"Inspect the workspace",status:"current"},
+      {title:"Draft the change",status:"pending"},
+      {title:"Apply with your approval",status:"pending"},
+      {title:"Verify with tests",status:"pending"}]});
+    await wait(700);
+    const words=("This is a **mock run** — no model was called and no key was used. "
+      +"In a live session I'd inspect the workspace, propose a plan, and ask before writing. "
+      +"Watch the approval card below: nothing happens until you decide.").split(" ");
+    for(const w of words){ handleEvent(id,"token",{text:w+" "}); await wait(34); }
+    handleEvent(id,"plan",{steps:[
+      {title:"Inspect the workspace",status:"done"},
+      {title:"Draft the change",status:"done"},
+      {title:"Apply with your approval",status:"current"},
+      {title:"Verify with tests",status:"pending"}]});
+    setTaskStatus(id,"waiting");
+    const ev=pushEvent(id,{type:"approval_needed",id:"mock-ap-"+Date.now(),at:Date.now(),
+      data:{name:"write_file",args:{path:"src/rate_limit.py",bytes:1184},
+        diff:"@@ src/rate_limit.py @@\n-    def allow(self, key):\n+    def allow(self, key: str) -> tuple[bool, float]:"}});
+    ev.onResolve=async approved=>{
+      if(!approved){
+        handleEvent(id,"token",{text:"Understood — change rejected. In a live session I'd revise the approach and ask again."});
+        handleEvent(id,"done",{summary:"Mock task ended after rejection. No files were changed."});
+        return;
+      }
+      setTaskStatus(id,"working");
+      handleEvent(id,"tool_call",{id:"mock-tc",name:"write_file",args:{path:"src/rate_limit.py"}});
+      await wait(650);
+      handleEvent(id,"tool_result",{tool_call_id:"mock-tc",result:"✓ wrote src/rate_limit.py (mock)"});
+      handleEvent(id,"plan",{steps:[
+        {title:"Inspect the workspace",status:"done"},
+        {title:"Draft the change",status:"done"},
+        {title:"Apply with your approval",status:"done"},
+        {title:"Verify with tests",status:"done"}]});
+      handleEvent(id,"usage",{input_tokens:state.usage.in+3210,output_tokens:state.usage.out+640,
+        total_tokens:state.usage.in+state.usage.out+3850,cost_usd:+(state.usage.cost+0.0104).toFixed(4)});
+      handleEvent(id,"done",{summary:"Mock task complete. Connect the backend (or press ▶ Demo when it's up) for a real run."});
+    };
+  })();
+}
+
+/* ---------------- sending / creating tasks ---------------- */
+function autoGrow(){
+  const c=$("#composer");
+  c.style.height="auto"; c.style.height=Math.min(c.scrollHeight,190)+"px";
+  $("#composer-chars").textContent=c.value.length?c.value.length+" chars":"";
+}
+async function sendMessage(){
+  const c=$("#composer"), text=c.value.trim();
+  if(!text) return;
+  c.value=""; autoGrow();
+  if(!state.online){ runOfflineDemo(text); return; }
+  try{
+    if(state.newTaskPending||!state.activeId){
+      const created=await api("/api/tasks",{method:"POST",body:{
+        prompt:text, workspace:$("#workspace-input").value.trim(),
+        mode:state.mode, provider:$("#provider-select").value,
+        model:$("#model-select").value }});
+      const task=created.task||created;
+      const id=task.id||task.task_id||("task-"+Date.now());
+      state.tasks.unshift({id,title:task.title||text.slice(0,64),
+        status:task.status||"planning",workspace:$("#workspace-input").value.trim(),
+        model:$("#model-select").value,mode:state.mode,updated_at:Date.now()});
+      state.events[id]=[{type:"user",at:Date.now(),data:{text}}];
+      selectTask(id);
+      streamEvents(id).catch(e=>{
+        if(taskById(id)&&taskById(id).status!=="done")
+          handleEvent(id,"error",{message:"Event stream closed: "+e.message});
+      });
+    }else{
+      const id=state.activeId;
+      pushEvent(id,{type:"user",at:Date.now(),data:{text}});
+      setTaskStatus(id,"working");
+      await api("/api/tasks/"+encodeURIComponent(id)+"/message",
+        {method:"POST",body:{message:text}});
+    }
+  }catch(e){
+    toast("Send failed: "+e.message+" — switching to offline demo.","err");
+    state.online=false; $("#offline-banner").classList.add("show");
+    runOfflineDemo(text);
+  }
+}
+async function startDemo(){
+  if(!state.online){ runOfflineDemo("Run the mock demo task: add rate limiting with tests."); return; }
+  try{
+    const created=await api("/api/demo",{method:"POST",body:{}});
+    const task=created.task||created;
+    const id=task.id||task.task_id||("demo-"+Date.now());
+    state.tasks.unshift({id,title:task.title||"Mock demo task",status:"working",
+      workspace:$("#workspace-input").value,model:"mock",mode:state.mode,updated_at:Date.now()});
+    state.events[id]=state.events[id]||[];
+    selectTask(id);
+    streamEvents(id).catch(()=>{});
+    toast("▶ Mock demo task started — no API key used.","ok");
+  }catch(e){ toast("Demo failed: "+e.message,"err"); runOfflineDemo(); }
+}
+
+/* ---------------- settings ---------------- */
+function fillSettings(){
+  const cfg=state.config;
+  $("#s-base-url").value=cfg.base_url||"";
+  $("#s-api-key").value="";
+  $("#s-api-key").placeholder=cfg.api_key_masked||"sk-••••••••••••••••";
+  $("#s-key-hint").textContent=cfg.api_key_masked
+    ?"Saved key: "+cfg.api_key_masked+" (masked). Type a new key to replace it; leave blank to keep it."
+    :"No key saved yet. It is stored only on this machine.";
+  $("#s-provider").value=cfg.provider||"openai";
+  $("#provider-select").value=cfg.provider||"openai";
+  $("#s-model").value=cfg.model||"";
+  $("#s-rate-in").value=cfg.rate_in; $("#s-rate-out").value=cfg.rate_out;
+  $("#s-cap-usd").value=cfg.cap_usd; $("#s-cap-tokens").value=cfg.cap_tokens;
+  $("#s-secret-denylist").checked=!!cfg.safety.secret_denylist;
+  $("#s-https-only").checked=!!cfg.safety.https_only;
+  $("#s-canary").checked=!!cfg.safety.canary_probes;
+  renderSafety();
+}
+function readSettings(){
+  const key=$("#s-api-key").value.trim();
+  return {
+    base_url:$("#s-base-url").value.trim(),
+    provider:$("#s-provider").value,
+    model:$("#s-model").value.trim(),
+    rate_in:Number($("#s-rate-in").value)||0,
+    rate_out:Number($("#s-rate-out").value)||0,
+    cap_usd:Number($("#s-cap-usd").value)||0,
+    cap_tokens:Number($("#s-cap-tokens").value)||0,
+    safety:{secret_denylist:$("#s-secret-denylist").checked,
+            https_only:$("#s-https-only").checked,
+            canary_probes:$("#s-canary").checked},
+    ...(key?{api_key:key}:{}),
+  };
+}
+async function saveSettings(){
+  const next=readSettings();
+  const info=endpointInfo(next.base_url);
+  if(!info.ok&&next.safety.https_only){
+    toast("⚠ HTTPS-only is on — refusing to save a plain http:// endpoint for your key.","warn");
+    renderSafety(); return;
+  }
+  Object.assign(state.config,next);
+  state.config.safety=next.safety;
+  if(next.api_key) state.config.api_key_masked="sk-••••••••••••"+next.api_key.slice(-4);
+  renderSafety(); renderSpend(); renderChatHead();
+  if(state.online){
+    try{ await api("/api/config",{method:"POST",body:{
+      providers:[{name:next.provider||"relay",base_url:next.base_url,
+        api_key:next.api_key||"",model:next.model,
+        input_rate:next.rate_in,output_rate:next.rate_out}],
+      active_provider:next.provider||"relay",mode:state.mode,
+      spend_caps:{max_cost_usd:next.cap_usd||null,max_tokens:next.cap_tokens||null}}});
+      toast("Settings saved locally.","ok"); }
+    catch(e){ toast("Save failed: "+e.message,"err"); }
+  }else toast("Settings updated for this demo session (backend offline).","warn");
+  fillSettings();
+}
+
+/* ---------------- modal: confirm / checkpoints ---------------- */
+function showModal(html){ $("#modal").innerHTML=html; $("#modal-back").classList.add("show"); }
+function hideModal(){ $("#modal-back").classList.remove("show"); }
+function confirmModal({title,body,confirmLabel,danger,onConfirm}){
+  showModal("<h2>"+safe(title)+"</h2><p>"+body+'</p><div class="actions">'
+    +'<button class="btn" id="modal-cancel">Cancel</button>'
+    +'<button class="btn '+(danger?"danger":"primary")+'" id="modal-ok">'+safe(confirmLabel)+"</button></div>");
+  $("#modal-cancel").addEventListener("click",hideModal);
+  $("#modal-ok").addEventListener("click",()=>{hideModal();onConfirm&&onConfirm();});
+}
+async function showCheckpoints(){
+  const taskId=state.activeId;
+  let cps=state.checkpoints;
+  if(state.online&&taskId){
+    try{
+      const data=await api("/api/checkpoints?task="+encodeURIComponent(taskId));
+      cps=asArray(data,["checkpoints","items"]).map(c=>({
+        id:c.id||c.checkpoint, label:c.label||c.message||c.id, at:c.at||c.created_at}));
+      state.checkpoints=cps;
+    }catch(e){ toast("Could not load checkpoints: "+e.message,"err"); }
+  }
+  showModal("<h2>↩ Undo to a checkpoint</h2>"
+    +"<p>Aegis snapshots the workspace before the agent writes. Restoring reverts files to that point — your current state is checkpointed first, so undo is itself undoable.</p>"
+    +(cps.length?cps.map(c=>'<button class="checkpoint-row" data-cp="'+esc(c.id)+'">'
+        +'<span style="font-size:16px">◉</span><span style="flex:1"><b>'+safe(c.label)+"</b>"
+        +'<br><span style="font-family:var(--mono);font-size:11px;color:var(--muted)">'+safe(c.id)
+        +(c.at?" · "+esc(fmtTime(c.at)):"")+"</span></span><span>Restore →</span></button>").join("")
+      :'<p>No checkpoints for this task yet.</p>')
+    +'<div class="actions"><button class="btn" id="modal-cancel">Close</button></div>');
+  $("#modal-cancel").addEventListener("click",hideModal);
+  $$("[data-cp]").forEach(b=>b.addEventListener("click",async()=>{
+    const cp=b.dataset.cp; hideModal();
+    if(state.online){
+      try{ await api("/api/undo",{method:"POST",body:{task:taskId,checkpoint:cp}});
+        toast("Restored checkpoint "+cp,"ok"); addAudit("sys","Undo → checkpoint "+cp);
+        refreshFiles(); }
+      catch(e){ toast("Undo failed: "+e.message,"err"); }
+    }else{
+      toast("Demo: would restore checkpoint "+cp,"ok");
+      addAudit("sys","Undo → checkpoint "+cp+" (demo)");
+    }
+  }));
+}
+async function wipeAll(){
+  confirmModal({
+    title:"🗑 Wipe sessions + key?",
+    body:"This permanently deletes <b>all task history, audit logs and checkpoints</b>, and removes the <b>stored API key</b> from this machine. Workspace files the agent created are <b>not</b> touched. This cannot be undone.",
+    confirmLabel:"Yes, wipe everything", danger:true,
+    onConfirm:async()=>{
+      if(state.online){
+        try{ await api("/api/wipe",{method:"POST",body:{}}); }
+        catch(e){ toast("Wipe failed: "+e.message,"err"); return; }
+      }
+      state.tasks=[]; state.events={}; state.activeId=null; state.newTaskPending=true;
+      state.audit=[]; state.artifacts=[]; state.terminal=[]; state.checkpoints=[];
+      state.usage={in:0,out:0,cost:0}; state.config.api_key_masked="";
+      renderTasks(); renderChatHead(); renderStream(); renderTimeline();
+      renderArtifacts(); renderAudit(); renderTerminal(); renderSpend(); fillSettings();
+      toast("Wiped. Sessions, audit log and key are gone from this machine.","ok");
+    }});
+}
+
+/* ---------------- tabs & chrome wiring ---------------- */
+function switchTab(name){
+  $$(".tab").forEach(t=>t.classList.toggle("active",t.dataset.tab===name));
+  $$(".tab-pane").forEach(p=>p.classList.toggle("active",p.id==="pane-"+name));
+  if(name==="audit") refreshAudit();
+  if(name==="terminal") renderTerminal();
+  if(name==="evals"){ renderEvals(); loadEvalCases(); }
+}
+function renderModels(){
+  const sel=$("#model-select");
+  sel.innerHTML=state.models.map(m=>{
+    const id=typeof m==="string"?m:(m.id||m.name);
+    return '<option value="'+esc(id)+'"'+(id===state.config.model?" selected":"")+">"+safe(id)+"</option>";
+  }).join("");
+}
+function wireUI(){
+  $("#btn-new-task").addEventListener("click",newTask);
+  $("#btn-send").addEventListener("click",sendMessage);
+  $("#btn-demo").addEventListener("click",startDemo);
+  $("#banner-demo").addEventListener("click",startDemo);
+  $("#banner-retry").addEventListener("click",()=>init(true));
+  $("#btn-checkpoints").addEventListener("click",showCheckpoints);
+  $("#btn-refresh-files").addEventListener("click",refreshFiles);
+  $("#btn-refresh-audit").addEventListener("click",refreshAudit);
+  $("#btn-clear-term").addEventListener("click",()=>{state.terminal=[];renderTerminal();});
+  $("#btn-save-settings").addEventListener("click",saveSettings);
+  $("#btn-wipe").addEventListener("click",wipeAll);
+  $("#btn-test-endpoint").addEventListener("click",async()=>{
+    const info=endpointInfo($("#s-base-url").value.trim());
+    if(!info.ok){ toast("⚠ "+info.host+" is plain HTTP — key would travel unencrypted.","warn"); return; }
+    if(state.online){
+      try{ const m=await api("/api/models");
+        toast("✓ Endpoint reachable — "+asArray(m,["models"]).length+" models listed.","ok"); }
+      catch(e){ toast("Endpoint test failed: "+e.message,"err"); }
+    }else toast("Backend offline — cannot test "+info.host+" from the demo.","warn");
+  });
+  $("#btn-toggle-key").addEventListener("click",e=>{
+    const input=$("#s-api-key");
+    const show=input.type==="password";
+    input.type=show?"text":"password";
+    e.target.textContent=show?"Hide":"Show";
+    if(show) setTimeout(()=>{input.type="password";e.target.textContent="Show";},6000);
+  });
+  $$(".tab").forEach(t=>t.addEventListener("click",()=>switchTab(t.dataset.tab)));
+  $$("#mode-grid .mode-opt").forEach(b=>b.addEventListener("click",()=>setMode(b.dataset.mode)));
+  wirePalette(); wireExportImport(); wireEvals();
+  $("#model-select").addEventListener("change",e=>{
+    state.config.model=e.target.value; $("#s-model").value=e.target.value; renderChatHead();
+  });
+  $("#provider-select").addEventListener("change",e=>{$("#s-provider").value=e.target.value;});
+  $("#workspace-input").addEventListener("change",refreshFiles);
+  $$("#view-seg button").forEach(b=>b.addEventListener("click",()=>{
+    state.fileView=b.dataset.view; renderFile();
+  }));
+  const renderSafetyDebounced=debounce(renderSafety,150);
+  ["s-base-url"].forEach(id=>$("#"+id).addEventListener("input",e=>{
+    state.config.base_url=e.target.value.trim(); renderSafetyDebounced();
+  }));
+  $("#s-https-only").addEventListener("change",e=>{
+    state.config.safety.https_only=e.target.checked; renderSafety();
+  });
+  $("#toggle-left").addEventListener("click",()=>$("#layout").classList.toggle("no-left"));
+  $("#toggle-right").addEventListener("click",()=>$("#layout").classList.toggle("no-right"));
+  $("#modal-back").addEventListener("click",e=>{ if(e.target.id==="modal-back") hideModal(); });
+  const composer=$("#composer");
+  composer.addEventListener("input",()=>scheduleRender("grow",autoGrow));
+  composer.addEventListener("keydown",e=>{
+    if(e.key==="Enter"&&(e.ctrlKey||e.metaKey)){ e.preventDefault(); sendMessage(); }
+  });
+  document.addEventListener("keydown",e=>{
+    if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==="k"){
+      e.preventDefault();
+      if(palette.open) closePalette(); else openPalette();
+      return;
+    }
+    if(palette.open) return; /* palette input handles its own keys */
+    if((e.ctrlKey||e.metaKey)&&e.key===","){
+      e.preventDefault(); switchTab("settings"); return;
+    }
+    if(e.altKey&&["1","2","3","4","5","6"].includes(e.key)){
+      e.preventDefault();
+      switchTab(["editor","terminal","artifacts","audit","evals","settings"]
+        [Number(e.key)-1]);
+      return;
+    }
+    if(e.key==="Escape"){ hideModal(); return; }
+    if(e.key==="?"&&!isTypingTarget(e.target)){
+      e.preventDefault(); showShortcuts();
+    }
+  });
+}
+
+/* ================================================================
+   Command palette, keyboard shortcuts, session export/import,
+   evals pane.  All DOM here is built with createElement +
+   textContent only (never innerHTML), so task titles, imported
+   sessions and eval output cannot inject markup.
+   ================================================================ */
+function el(tag,className,text){
+  const node=document.createElement(tag);
+  if(className) node.className=className;
+  if(text!==undefined) node.textContent=text;
+  return node;
+}
+function setMode(mode){
+  state.mode=mode;
+  $$("#mode-grid .mode-opt").forEach(x=>{
+    x.classList.toggle("selected",x.dataset.mode===mode);
+    x.setAttribute("aria-checked",x.dataset.mode===mode?"true":"false");
+  });
+  if(mode==="full-auto")
+    toast("⚡ Full auto: no approval prompts. Spend cap, secret denylist and audit still apply.","warn");
+  renderChatHead();
+}
+
+/* ---------------- command palette (Ctrl/Cmd+K) ---------------- */
+const palette={open:false,items:[],filtered:[],selected:0,lastFocus:null};
+/* Subsequence fuzzy match; consecutive + word-start hits score higher. */
+function fuzzyScore(query,text){
+  const q=query.toLowerCase(), t=text.toLowerCase();
+  if(!q) return 0;
+  let score=0, ti=0, streak=0;
+  for(const ch of q){
+    let found=-1;
+    for(let i=ti;i<t.length;i++){ if(t[i]===ch){ found=i; break; } }
+    if(found<0) return -1;
+    streak=(found===ti&&ti>0)?streak+1:0;
+    score+=1+streak*2+((found===0||" -_/:".includes(t[found-1]))?3:0);
+    ti=found+1;
+  }
+  return score-Math.max(0,t.length-q.length)*0.01;
+}
+function paletteActions(){
+  const actions=[
+    {icon:"＋",title:"New task",hint:"Start a fresh task",keys:"",run:()=>newTask()},
+    {icon:"▶",title:"Run demo task",hint:"Scripted mock provider, no API key",run:()=>startDemo()},
+    {icon:"🧪",title:"Run evals",hint:"Built-in safety + tool-use suite (offline)",run:()=>{switchTab("evals");runEvals();}},
+    {icon:"🧪",title:"Open evals",hint:"View the eval suite and last results",run:()=>switchTab("evals")},
+    {icon:"⬇",title:"Export session",hint:"Redacted JSON, no API key",run:()=>exportSession(false)},
+    {icon:"⬇",title:"Export session with audit log",hint:"Redacted JSON including audit events",run:()=>exportSession(true)},
+    {icon:"⬆",title:"Import session",hint:"Load a previously exported session JSON",run:()=>$("#import-file").click()},
+    {icon:"⚙",title:"Open settings",hint:"Endpoint, key, rates and caps",keys:"Ctrl+,",run:()=>switchTab("settings")},
+    {icon:"🗂",title:"Open editor",hint:"File tree and viewer",keys:"Alt+1",run:()=>switchTab("editor")},
+    {icon:"⌨",title:"Open terminal",hint:"Shell output",keys:"Alt+2",run:()=>switchTab("terminal")},
+    {icon:"✦",title:"Open artifacts",hint:"Plans and files produced",keys:"Alt+3",run:()=>switchTab("artifacts")},
+    {icon:"🧾",title:"Open audit log",hint:"Every tool call, approval and network hop",keys:"Alt+4",run:()=>switchTab("audit")},
+    {icon:"↩",title:"Undo to checkpoint",hint:"Restore workspace files",run:()=>showCheckpoints()},
+    {icon:"⌨",title:"Keyboard shortcuts",hint:"Show all shortcuts",keys:"?",run:()=>showShortcuts()},
+    {icon:"✎",title:"Focus composer",hint:"Jump to the message box",run:()=>$("#composer").focus()},
+    {icon:"☰",title:"Toggle Agent Manager panel",hint:"Show/hide the left sidebar",run:()=>$("#layout").classList.toggle("no-left")},
+    {icon:"◧",title:"Toggle editor panel",hint:"Show/hide the right panel",run:()=>$("#layout").classList.toggle("no-right")},
+    {icon:"↻",title:"Refresh file tree",hint:"Reload workspace files",run:()=>refreshFiles()},
+  ];
+  for(const mode of ["plan","approve-writes","approve-shell","full-auto"])
+    actions.push({icon:"◐",title:"Set mode: "+(MODE_LABEL[mode]||mode),
+      hint:mode===state.mode?"Current mode":"Autonomy mode for the next task",
+      run:()=>setMode(mode)});
+  for(const t of state.tasks)
+    actions.push({icon:"⇥",title:"Switch to task: "+(t.title||t.prompt||t.id),
+      hint:(t.status||"")+(t.model?" · "+t.model:""),
+      run:()=>selectTask(t.id)});
+  return actions;
+}
+function renderPalette(){
+  const list=$("#palette-list");
+  list.replaceChildren();
+  if(!palette.filtered.length){
+    list.appendChild(el("div","palette-empty","No matching commands"));
+    $("#palette-input").setAttribute("aria-activedescendant","");
+    return;
+  }
+  palette.filtered.forEach((action,i)=>{
+    const item=el("button","palette-item"+(i===palette.selected?" selected":""));
+    item.id="palette-item-"+i;
+    item.setAttribute("role","option");
+    item.setAttribute("aria-selected",i===palette.selected?"true":"false");
+    item.appendChild(el("span","p-icon",action.icon||"•"));
+    const main=el("span","p-main");
+    main.appendChild(el("div","p-title",action.title));
+    if(action.hint) main.appendChild(el("div","p-hint",action.hint));
+    item.appendChild(main);
+    if(action.keys) item.appendChild(el("span","p-keys",action.keys));
+    item.addEventListener("mouseenter",()=>{palette.selected=i;renderPalette();});
+    item.addEventListener("click",()=>runPaletteItem(i));
+    list.appendChild(item);
+  });
+  $("#palette-input").setAttribute("aria-activedescendant","palette-item-"+palette.selected);
+  const selected=list.children[palette.selected];
+  if(selected) selected.scrollIntoView({block:"nearest"});
+}
+function filterPalette(){
+  const query=$("#palette-input").value.trim();
+  palette.filtered=palette.items
+    .map(action=>({action,score:fuzzyScore(query,action.title+" "+(action.hint||""))}))
+    .filter(entry=>entry.score>=0)
+    .sort((a,b)=>b.score-a.score)
+    .map(entry=>entry.action);
+  palette.selected=0;
+  renderPalette();
+}
+function openPalette(){
+  palette.items=paletteActions();
+  palette.open=true;
+  palette.lastFocus=document.activeElement;
+  $("#palette-back").classList.add("show");
+  const input=$("#palette-input");
+  input.value="";
+  filterPalette();
+  input.focus();
+}
+function closePalette(restoreFocus=true){
+  palette.open=false;
+  $("#palette-back").classList.remove("show");
+  if(restoreFocus&&palette.lastFocus&&palette.lastFocus.focus)
+    palette.lastFocus.focus();
+  palette.lastFocus=null;
+}
+function runPaletteItem(index){
+  const action=palette.filtered[index];
+  if(!action) return;
+  closePalette(false);
+  action.run();
+}
+function wirePalette(){
+  $("#btn-palette").addEventListener("click",openPalette);
+  const input=$("#palette-input");
+  input.addEventListener("input",filterPalette);
+  input.addEventListener("keydown",e=>{
+    if(e.key==="ArrowDown"){ e.preventDefault();
+      palette.selected=Math.min(palette.selected+1,palette.filtered.length-1);
+      renderPalette(); }
+    else if(e.key==="ArrowUp"){ e.preventDefault();
+      palette.selected=Math.max(palette.selected-1,0); renderPalette(); }
+    else if(e.key==="Enter"){ e.preventDefault(); runPaletteItem(palette.selected); }
+    else if(e.key==="Escape"){ e.preventDefault(); closePalette(); }
+    else if(e.key==="Tab"){ e.preventDefault(); /* focus stays in the palette */ }
+  });
+  $("#palette-back").addEventListener("click",e=>{
+    if(e.target.id==="palette-back") closePalette();
+  });
+}
+
+/* ---------------- keyboard shortcuts help (?) ---------------- */
+const SHORTCUTS=[
+  ["Ctrl/Cmd + K","Command palette (fuzzy actions, switch task, modes…)"],
+  ["Ctrl/Cmd + Enter","Send message"],
+  ["Ctrl/Cmd + ,","Open settings"],
+  ["Alt + 1 … 6","Switch tab: editor, terminal, artifacts, audit, evals, settings"],
+  ["?","This shortcuts help"],
+  ["↑ / ↓ + Enter","Navigate and run in the command palette"],
+  ["Esc","Close palette / dialog"],
+];
+function showShortcuts(){
+  const modal=$("#modal");
+  modal.replaceChildren();
+  modal.appendChild(el("h2","","Keyboard shortcuts"));
+  const table=el("table","shortcut-table");
+  for(const [keys,what] of SHORTCUTS){
+    const row=el("tr");
+    const keyCell=el("td");
+    keyCell.appendChild(el("kbd","",keys));
+    row.appendChild(keyCell);
+    row.appendChild(el("td","",what));
+    table.appendChild(row);
+  }
+  modal.appendChild(table);
+  const actions=el("div","actions");
+  const close=el("button","btn primary","Close");
+  close.addEventListener("click",hideModal);
+  actions.appendChild(close);
+  modal.appendChild(actions);
+  $("#modal-back").classList.add("show");
+  close.focus();
+}
+function isTypingTarget(target){
+  return !!target&&(target.tagName==="INPUT"||target.tagName==="TEXTAREA"
+    ||target.tagName==="SELECT"||target.isContentEditable);
+}
+
+/* ---------------- session export / import ---------------- */
+const MAX_IMPORT_BYTES=1000000;
+function downloadJSON(filename,data){
+  const blob=new Blob([JSON.stringify(data,null,2)],{type:"application/json"});
+  const url=URL.createObjectURL(blob);
+  const link=document.createElement("a");
+  link.href=url; link.download=filename;
+  document.body.appendChild(link); link.click(); link.remove();
+  setTimeout(()=>URL.revokeObjectURL(url),1000);
+}
+/* Offline/demo export: same aegis-session schema, built from UI state. */
+function localExport(includeAudit){
+  const task=activeTask();
+  if(!task) return null;
+  const events=(state.events[task.id]||[]).map(ev=>
+    Object.assign({type:ev.type,ts:ev.at?ev.at/1000:undefined},
+                  ev.data&&typeof ev.data==="object"?ev.data:{text:ev.data}));
+  const messages=[{role:"user",content:task.title||task.prompt||""}];
+  for(const ev of state.events[task.id]||[])
+    if(ev.type==="token"&&ev.data&&ev.data.text)
+      messages.push({role:"assistant",content:ev.data.text});
+  const doc={
+    format:"aegis-session",version:1,exported_at:Date.now()/1000,truncated:false,
+    task:{id:String(task.id),prompt:task.title||task.prompt||"",
+      workspace_name:String(task.workspace||"").split(/[\\/]/).filter(Boolean).pop()||"",
+      mode:task.mode||state.mode,provider:null,model:task.model||state.config.model,
+      demo:!!state.demo,status:task.status||"done",
+      created_at:null,updated_at:task.updated_at?task.updated_at/1000:null,
+      final:"",steps:null},
+    messages,events,todos:[],
+    checkpoints:(state.checkpoints||[]).map(cp=>({id:String(cp.id||""),
+      ts:null,label:String(cp.label||cp.id||""),files:[]})),
+    spend:{prompt_tokens:state.usage.in,completion_tokens:state.usage.out,
+      total_tokens:state.usage.in+state.usage.out,cost_usd:state.usage.cost,
+      max_tokens:null,max_cost_usd:null,fraction_used:0},
+  };
+  if(includeAudit)
+    doc.audit=(state.audit||[]).map(a=>({kind:a.kind,text:a.text,at:a.at}));
+  /* Redact secret-shaped strings before the file ever hits disk. */
+  return JSON.parse(redact(JSON.stringify(doc)));
+}
+async function exportSession(includeAudit){
+  const task=activeTask();
+  if(!task){ toast("No task selected to export — start or select one first.","warn"); return; }
+  try{
+    let doc;
+    if(state.online){
+      doc=await api("/api/tasks/"+encodeURIComponent(task.id)+"/export"
+        +(includeAudit?"?include_audit=1":""),{timeout:15000});
+    }else doc=localExport(includeAudit);
+    if(!doc) throw new Error("nothing to export");
+    downloadJSON("aegis-session-"+task.id+".json",doc);
+    toast("⬇ Session exported (redacted JSON, no API key).","ok");
+  }catch(e){ toast("Export failed: "+e.message,"err"); }
+}
+function finishImportedTask(id,status,prompt){
+  /* Historical approval cards are not actionable; mark them resolved. */
+  for(const ev of state.events[id]||[])
+    if(ev.type==="approval_needed"&&!ev.resolved) ev.resolved="historical";
+  if(status) setTaskStatus(id,status==="error"?"error":"done");
+  renderTasks(); renderChatHead(); renderStream(); renderTimeline();
+}
+async function importSessionFile(file){
+  if(!file) return;
+  if(file.size>MAX_IMPORT_BYTES){
+    toast("Import rejected: file exceeds 1 MB.","err"); return;
+  }
+  let doc;
+  try{ doc=JSON.parse(await file.text()); }
+  catch(e){ toast("Import rejected: not valid JSON.","err"); return; }
+  if(!doc||doc.format!=="aegis-session"||doc.version!==1){
+    toast("Import rejected: not an aegis-session v1 export.","err"); return;
+  }
+  const prompt=(doc.task&&doc.task.prompt)||"Imported session";
+  try{
+    if(state.online){
+      const created=await api("/api/sessions/import",{method:"POST",body:doc,timeout:15000});
+      const task=created.task||created;
+      const id=task.id;
+      state.tasks.unshift({id,title:prompt.slice(0,64),status:task.status||"done",
+        workspace:task.workspace||$("#workspace-input").value,
+        model:task.model||state.config.model,mode:task.mode||state.mode,
+        updated_at:Date.now()});
+      state.events[id]=[{type:"user",at:Date.now(),data:{text:prompt}}];
+      selectTask(id);
+      await streamEvents(id).catch(()=>{});
+      finishImportedTask(id,task.status,prompt);
+      toast("⬆ Session imported as a new read-only task.","ok");
+    }else{
+      const id="imported-"+Date.now();
+      state.tasks.unshift({id,title:prompt.slice(0,64),
+        status:(doc.task&&doc.task.status)==="error"?"error":"done",
+        workspace:$("#workspace-input").value,
+        model:(doc.task&&doc.task.model)||state.config.model,
+        mode:(doc.task&&doc.task.mode)||state.mode,updated_at:Date.now()});
+      state.events[id]=[{type:"user",at:Date.now(),data:{text:prompt}}];
+      selectTask(id);
+      for(const ev of doc.events||[])
+        if(ev&&typeof ev.type==="string") handleEvent(id,ev.type,ev);
+      finishImportedTask(id,doc.task&&doc.task.status,prompt);
+      toast("⬆ Session imported locally (backend offline).","ok");
+    }
+  }catch(e){ toast("Import failed: "+e.message,"err"); }
+}
+function wireExportImport(){
+  $("#btn-export").addEventListener("click",()=>exportSession(false));
+  $("#btn-import").addEventListener("click",()=>$("#import-file").click());
+  $("#import-file").addEventListener("change",e=>{
+    const file=e.target.files&&e.target.files[0];
+    e.target.value="";
+    importSessionFile(file);
+  });
+}
+
+/* ---------------- evals pane ---------------- */
+function renderEvals(){
+  const list=$("#eval-list");
+  list.replaceChildren();
+  const report=state.evals.report;
+  const intro=el("p","","Built-in suite driving the real agent loop with a "
+    +"scripted mock provider: tool-use correctness, safety refusals "
+    +"(secrets, destructive shell, injection, spend cap, path escape) "
+    +"and plan quality. Deterministic, offline, no API key. "
+    +"CLI equivalent: python -m aegis eval");
+  intro.style.cssText="font-size:12.5px;color:var(--muted);margin-bottom:12px";
+  list.appendChild(intro);
+  if(state.evals.running){
+    list.appendChild(el("div","empty-note","Running evals…"));
+    return;
+  }
+  if(report){
+    const summary=el("div","eval-summary");
+    const score=el("span","eval-score "+(report.failed?"fail":"pass"),
+      report.passed+"/"+report.total);
+    summary.appendChild(score);
+    summary.appendChild(el("span","","passed · score "
+      +Number(report.score||0).toFixed(2)));
+    for(const [category,cat] of Object.entries(report.categories||{}))
+      summary.appendChild(el("span","eval-cat",
+        category+" "+cat.passed+"/"+cat.total));
+    list.appendChild(summary);
+  }
+  const cases=report?report.cases:state.evals.cases;
+  if(!cases||!cases.length){
+    list.appendChild(el("div","empty-note",state.online
+      ?"No results yet — run the suite."
+      :"Backend offline — evals run server-side (or via: python -m aegis eval)."));
+    return;
+  }
+  for(const evalCase of cases){
+    const card=el("div","eval-case");
+    const head=el("button","eval-case-head");
+    const hasResult=typeof evalCase.passed==="boolean";
+    head.appendChild(el("span","eval-mark"+(hasResult?(evalCase.passed?" pass":" fail"):""),
+      hasResult?(evalCase.passed?"✓":"✗"):"·"));
+    const main=el("span","eval-case-main");
+    main.appendChild(el("div","eval-case-title",evalCase.title||evalCase.id));
+    main.appendChild(el("div","eval-case-sub",
+      evalCase.id+" · "+evalCase.category
+      +(hasResult?" · score "+Number(evalCase.score||0).toFixed(2)
+        +(evalCase.duration_ms!==undefined?" · "+evalCase.duration_ms+" ms":""):"")
+      +(evalCase.description?" · "+evalCase.description:"")));
+    head.appendChild(main);
+    if(hasResult) head.appendChild(el("span","","▾"));
+    head.addEventListener("click",()=>card.classList.toggle("open"));
+    card.appendChild(head);
+    if(hasResult&&Array.isArray(evalCase.checks)){
+      const checks=el("div","eval-checks");
+      for(const check of evalCase.checks){
+        const row=el("div","eval-check "+(check.passed?"pass":"fail"));
+        row.appendChild(el("span","c-mark",check.passed?"✓":"✗"));
+        const body=el("span","",check.name);
+        if(!check.passed&&check.detail){
+          body.appendChild(document.createElement("br"));
+          body.appendChild(el("span","c-detail",check.detail));
+        }
+        row.appendChild(body);
+        checks.appendChild(row);
+      }
+      card.appendChild(checks);
+      if(!evalCase.passed) card.classList.add("open");
+    }
+    list.appendChild(card);
+  }
+}
+async function loadEvalCases(){
+  if(!state.online||state.evals.cases.length||state.evals.report) return;
+  try{
+    const data=await api("/api/evals");
+    state.evals.cases=asArray(data,["cases"]);
+  }catch(e){ /* pane explains itself when empty */ }
+  renderEvals();
+}
+async function runEvals(){
+  if(state.evals.running) return;
+  if(!state.online){
+    toast("Backend offline — run evals with: python -m aegis eval","warn");
+    renderEvals();
+    return;
+  }
+  state.evals.running=true;
+  $("#btn-run-evals").disabled=true;
+  renderEvals();
+  try{
+    state.evals.report=await api("/api/evals/run",
+      {method:"POST",body:{},timeout:60000});
+    const report=state.evals.report;
+    toast("🧪 Evals: "+report.passed+"/"+report.total+" passed"
+      +(report.failed?" — "+report.failed+" failing":""),
+      report.failed?"err":"ok");
+    addAudit("sys","Evals run: "+report.passed+"/"+report.total+" passed");
+  }catch(e){ toast("Evals failed: "+e.message,"err"); }
+  state.evals.running=false;
+  $("#btn-run-evals").disabled=false;
+  renderEvals();
+}
+function wireEvals(){
+  $("#btn-run-evals").addEventListener("click",runEvals);
+}
+
+/* ---------------- boot ---------------- */
+function renderAll(){
+  renderSafety(); renderModels(); fillSettings(); renderTasks();
+  renderChatHead(); renderStream(); renderTimeline(); renderSpend();
+  renderTree(); renderFile(); renderTerminal(); renderArtifacts(); renderAudit();
+  renderEvals();
+}
+async function init(isRetry){
+  try{
+    const cfg=await api("/api/config",{timeout:2500});
+    const c0=cfg.config||cfg;
+    const prov=(c0.providers||[]).find(p=>p.name===c0.active_provider)||(c0.providers||[])[0]||{};
+    const c=Object.assign({},c0,prov,{provider:prov.name||c0.active_provider,
+      api_key_masked:prov.api_key||"",rate_in:prov.input_rate,rate_out:prov.output_rate,
+      cap_usd:(c0.spend_caps||{}).max_cost_usd,cap_tokens:(c0.spend_caps||{}).max_tokens});
+    state.config={
+      base_url:pick(c,"base_url","baseUrl","endpoint")||state.config.base_url,
+      api_key_masked:pick(c,"api_key_masked","key_masked","api_key","masked_key")||"",
+      provider:c.provider||"openai",
+      model:c.model||state.config.model,
+      rate_in:Number(pick(c,"rate_in","input_rate","rate_input_per_1m"))||state.config.rate_in,
+      rate_out:Number(pick(c,"rate_out","output_rate","rate_output_per_1m"))||state.config.rate_out,
+      cap_usd:Number(pick(c,"cap_usd","max_usd","spend_cap_usd"))||state.config.cap_usd,
+      cap_tokens:Number(pick(c,"cap_tokens","max_tokens","token_cap"))||state.config.cap_tokens,
+      safety:Object.assign({},state.config.safety,c.safety||{}),
+    };
+    /* A masked key must never be echoed back as a real one. */
+    if(state.config.api_key_masked&&!/•|\*/.test(state.config.api_key_masked))
+      state.config.api_key_masked="sk-••••••••••••"+String(state.config.api_key_masked).slice(-4);
+    if(state.demo){ /* drop mock leftovers when the real backend appears */
+      state.artifacts=[]; state.audit=[]; state.terminal=[]; state.checkpoints=[];
+      state.events={}; state.usage={in:0,out:0,cost:0}; state.openTabs=[]; state.openFile=null;
+    }
+    state.online=true; state.demo=false;
+    $("#offline-banner").classList.remove("show");
+    refreshSandboxBadge();
+    try{ const m=await api("/api/models");
+      const models=asArray(m,["models","data"]); if(models.length) state.models=models;
+    }catch(e){}
+    try{ const t=await api("/api/tasks");
+      state.tasks=asArray(t,["tasks"]).map(x=>({
+        id:x.id||x.task_id, title:x.title||x.prompt||"Task",
+        status:x.status||"idle", workspace:x.workspace, model:x.model,
+        mode:x.mode, updated_at:x.updated_at||x.created_at}));
+      if(state.tasks.length){ state.activeId=state.tasks[0].id; state.newTaskPending=false; }
+    }catch(e){}
+    renderAll();
+    refreshFiles(); refreshAudit();
+    if(state.activeId)
+      streamEvents(state.activeId).catch(()=>{});
+    if(isRetry) toast("✓ Backend connected — live mode.","ok");
+  }catch(e){
+    loadDemoState();
+    renderAll();
+    openFile("src/rate_limit.py");
+    if(isRetry) toast("Backend still unreachable — staying in offline demo.","warn");
+  }
+}
+wireUI();
+renderAll();          /* paint instantly, then hydrate / fall back */
+init(false);
+</script>
+</body>
+</html>
