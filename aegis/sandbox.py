@@ -29,6 +29,7 @@ import os
 import platform
 import re
 import subprocess
+import tempfile
 import threading
 from dataclasses import dataclass
 from pathlib import Path
@@ -42,7 +43,10 @@ LEVELS = ("none", "bubblewrap", "firejail", "sandbox-exec")
 
 # Sensitive directories masked even when they sit inside the workspace
 # (e.g. the user picked their home directory as the workspace).
-_MASKED_SUBDIRS = (".ssh", ".aws", ".gnupg", ".config/aegis")
+_MASKED_SUBDIRS = (".ssh", ".aws", ".gnupg", ".azure", ".kube",
+                   ".docker", ".config/aegis")
+_SANDBOX_SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv",
+                      ".tox", "dist", "build", ".pytest_cache", "target"}
 _SAFE_ETC = ("/etc/ld.so.cache", "/etc/ssl", "/etc/ca-certificates",
              "/etc/localtime", "/etc/hosts")
 _SYSTEM_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
@@ -142,14 +146,6 @@ def _masked_paths(workspace: Path,
     """(secret files, sensitive dirs) inside the workspace to mask."""
     allowed = {str(Path(w).resolve()) for w in whitelist or ()}
     files, dirs = [], []
-    try:
-        children = list(workspace.iterdir())
-    except OSError:
-        children = []
-    for child in children:
-        if child.is_file() and is_secret_path(child) \
-                and str(child.resolve()) not in allowed:
-            files.append(child)
     for rel in _MASKED_SUBDIRS:
         target = workspace / rel
         if target.is_dir() and not any(
@@ -157,6 +153,37 @@ def _masked_paths(workspace: Path,
                 or a.startswith(str(target.resolve()) + os.sep)
                 for a in allowed):
             dirs.append(target)
+    git_cfg = workspace / ".git" / "config"
+    if git_cfg.is_file() and str(git_cfg.resolve()) not in allowed:
+        files.append(git_cfg)
+    masked_dir_set = {str(d) for d in dirs}
+    seen = 0
+    stack = [(workspace, 0)]
+    while stack and seen < 2_000:
+        cur, depth = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                entries = sorted(it, key=lambda e: e.name)
+        except OSError:
+            continue
+        for entry in entries:
+            seen += 1
+            if seen > 2_000:
+                break
+            p = Path(entry.path)
+            try:
+                if entry.is_dir(follow_symlinks=False):
+                    if entry.name in _SANDBOX_SKIP_DIRS \
+                            or entry.path in masked_dir_set:
+                        continue
+                    if depth < 6:
+                        stack.append((p, depth + 1))
+                elif entry.is_file(follow_symlinks=False) \
+                        and is_secret_path(p) \
+                        and str(p.resolve()) not in allowed:
+                    files.append(p)
+            except OSError:
+                continue
     return files, dirs
 
 
@@ -205,12 +232,21 @@ def _firejail_argv(binary, command, workspace, network, env, whitelist):
     argv = [binary, "--quiet", "--noprofile",
             f"--private={workspace}", "--private-tmp", "--private-dev",
             "--caps.drop=all", "--nonewprivs", "--noroot",
-            "--read-only=/usr", "--read-only=/etc"]
+            "--read-only=/", "--blacklist=/root", "--blacklist=/var/tmp",
+            "--blacklist=/dev/shm"]
     if not network:
         argv.append("--net=none")
     files, dirs = _masked_paths(workspace, whitelist)
+    home = Path.home()
     for path in files + dirs:
         argv.append(f"--blacklist={path}")
+        try:
+            rel = path.relative_to(workspace)
+            aliased = home / rel
+            if aliased != path:
+                argv.append(f"--blacklist={aliased}")
+        except ValueError:
+            pass
     # --private=<ws> makes the workspace $HOME; force cwd there too
     # without interpolating the command into a quoted string.
     argv += ["/bin/sh", "-c",
@@ -224,6 +260,7 @@ def _seatbelt_profile(workspace, network, whitelist) -> str:
         escaped = str(path).replace("\\", "\\\\").replace('"', '\\"')
         return f'(subpath "{escaped}")'
 
+    sandbox_tmp = Path(tempfile.gettempdir()).resolve() / "aegis-sandbox"
     lines = [
         "(version 1)",
         "(deny default)",
@@ -233,7 +270,7 @@ def _seatbelt_profile(workspace, network, whitelist) -> str:
             "/usr", "/bin", "/sbin", "/System", "/Library",
             "/private/etc", "/etc", "/dev")) + ")",
         "(allow file-read* file-write* " + " ".join(
-            [sub(workspace), sub("/private/tmp"), sub("/tmp"),
+            [sub(workspace), sub(sandbox_tmp),
              '(literal "/dev/null")', sub("/dev/fd")]) + ")",
     ]
     files, dirs = _masked_paths(workspace, whitelist)

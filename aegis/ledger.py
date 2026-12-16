@@ -18,6 +18,7 @@ under-counting spend is exactly the failure this file exists to prevent.
 from __future__ import annotations
 
 import json
+import math
 import os
 import threading
 from datetime import datetime
@@ -26,13 +27,48 @@ from typing import Callable, Optional
 
 try:
     import fcntl
-except ImportError:  # Windows: thread lock + O_APPEND still apply
+except ImportError:  # Windows: shared per-path lock + O_APPEND still apply
     fcntl = None
 
 from .config import default_data_dir
-from .safety import SafetyError, SpendLimitExceeded
+from .safety import SafetyError, SpendLimitExceeded, SpendTracker
 
 WARNING_FRACTION = 0.8
+
+_LEDGER_LOCKS: dict[str, threading.Lock] = {}
+_LEDGER_LOCKS_GUARD = threading.Lock()
+
+
+def _ledger_lock_for(path: Path) -> threading.Lock:
+    key = str(path.resolve())
+    with _LEDGER_LOCKS_GUARD:
+        lock = _LEDGER_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _LEDGER_LOCKS[key] = lock
+        return lock
+
+
+def _pos_int(value) -> Optional[int]:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(num) or num <= 0:
+        return None
+    return int(num)
+
+
+def _pos_float(value) -> Optional[float]:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return num if math.isfinite(num) and num > 0 else None
 
 
 def default_ledger_path() -> Path:
@@ -55,13 +91,13 @@ class SpendLedger:
                  now_fn: Optional[Callable[[], datetime]] = None):
         self.path = Path(path).expanduser() if path else default_ledger_path()
         self.caps = {
-            "global_max_tokens": global_max_tokens or None,
-            "global_max_cost_usd": global_max_cost_usd or None,
-            "daily_max_tokens": daily_max_tokens or None,
-            "daily_max_cost_usd": daily_max_cost_usd or None,
+            "global_max_tokens": _pos_int(global_max_tokens),
+            "global_max_cost_usd": _pos_float(global_max_cost_usd),
+            "daily_max_tokens": _pos_int(daily_max_tokens),
+            "daily_max_cost_usd": _pos_float(daily_max_cost_usd),
         }
         self._now = now_fn or (lambda: datetime.now().astimezone())
-        self._lock = threading.Lock()
+        self._lock = _ledger_lock_for(self.path)
 
     @classmethod
     def from_config(cls, config: dict,
@@ -102,14 +138,16 @@ class SpendLedger:
 
     @staticmethod
     def _sum(entries: list) -> dict:
-        prompt = sum(int(e.get("prompt_tokens") or 0) for e in entries)
-        completion = sum(int(e.get("completion_tokens") or 0) for e in entries)
+        prompt = sum(SpendTracker._safe_count(e.get("prompt_tokens"))
+                     for e in entries)
+        completion = sum(SpendTracker._safe_count(e.get("completion_tokens"))
+                         for e in entries)
+        cost = sum(SpendTracker._safe_rate(e.get("cost_usd")) for e in entries)
         return {
             "prompt_tokens": prompt,
             "completion_tokens": completion,
             "total_tokens": prompt + completion,
-            "cost_usd": round(sum(float(e.get("cost_usd") or 0)
-                                  for e in entries), 6),
+            "cost_usd": round(cost, 6),
             "requests": len(entries),
         }
 
@@ -154,7 +192,7 @@ class SpendLedger:
                         + (" today" if scope == "daily" else ""))
         return None
 
-    def status(self) -> dict:
+    def _status_unlocked(self) -> dict:
         totals = self.totals()
         fractions = self._fractions(totals)
         worst = max(fractions.values())
@@ -170,9 +208,30 @@ class SpendLedger:
             "corrupt_lines": totals["corrupt_lines"],
         }
 
+    def status(self) -> dict:
+        with self._lock:
+            return self._status_unlocked()
+
     def entries(self, limit: int = 50) -> list:
-        entries, _ = self._read_entries()
+        with self._lock:
+            entries, _ = self._read_entries()
         return entries[-max(0, limit):] if limit else []
+
+    def remaining_tokens(self) -> Optional[int]:
+        """Tightest remaining token headroom across global/daily caps."""
+        if not (self.caps["global_max_tokens"]
+                or self.caps["daily_max_tokens"]):
+            return None
+        with self._lock:
+            totals = self.totals()
+        rem = []
+        if self.caps["global_max_tokens"]:
+            rem.append(max(0, self.caps["global_max_tokens"]
+                           - totals["global"]["total_tokens"]))
+        if self.caps["daily_max_tokens"]:
+            rem.append(max(0, self.caps["daily_max_tokens"]
+                           - totals["today"]["total_tokens"]))
+        return min(rem) if rem else None
 
     # -- enforcement ---------------------------------------------------------
     def check_before_call(self) -> dict:
@@ -180,7 +239,8 @@ class SpendLedger:
 
         Returns the status dict (callers may surface the 80% warning).
         """
-        status = self.status()
+        with self._lock:
+            status = self._status_unlocked()
         if status["corrupt_lines"] and self.has_caps:
             raise SafetyError(
                 f"spend ledger {self.path} has "
@@ -203,15 +263,19 @@ class SpendLedger:
         ``warning`` is set only on the record that crosses 80% of a cap,
         so the UI event fires once per crossing, not on every call.
         """
-        usage = usage or {}
-        prompt = int(usage.get("prompt_tokens")
-                     or usage.get("input_tokens") or 0)
-        completion = int(usage.get("completion_tokens")
-                         or usage.get("output_tokens") or 0)
-        if not prompt and not completion and usage.get("total_tokens"):
-            prompt = int(usage["total_tokens"])
-        cost = (prompt * (input_rate or 0)
-                + completion * (output_rate or 0)) / 1_000_000
+        usage = usage if isinstance(usage, dict) else {}
+        prompt = SpendTracker._safe_count(
+            usage.get("prompt_tokens") if usage.get("prompt_tokens") is not None
+            else usage.get("input_tokens"))
+        completion = SpendTracker._safe_count(
+            usage.get("completion_tokens")
+            if usage.get("completion_tokens") is not None
+            else usage.get("output_tokens"))
+        if not prompt and not completion:
+            prompt = SpendTracker._safe_count(usage.get("total_tokens"))
+        in_rate = SpendTracker._safe_rate(input_rate)
+        out_rate = SpendTracker._safe_rate(output_rate)
+        cost = (prompt * in_rate + completion * out_rate) / 1_000_000
         now = self._now()
         entry = {
             "ts": now.timestamp(),
@@ -227,7 +291,7 @@ class SpendLedger:
         with self._lock:
             before = self._fractions(self.totals())
             self._append(entry)
-            status = self.status()
+            status = self._status_unlocked()
         after = status["fraction_used"]
         warning = None
         for scope in ("global", "daily"):
@@ -245,13 +309,19 @@ class SpendLedger:
                 "hard_stop": bool(status["exceeded"])}
 
     def _append(self, entry: dict) -> None:
+        parent_existed = self.path.parent.exists()
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            os.chmod(self.path.parent, 0o700)
-        except OSError:
-            pass
+        if not parent_existed or self.path.parent.name == "aegis":
+            try:
+                os.chmod(self.path.parent, 0o700)
+            except OSError:
+                pass
         line = (json.dumps(entry) + "\n").encode("utf-8")
-        fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        fd = os.open(
+            self.path,
+            os.O_WRONLY | os.O_CREAT | os.O_APPEND
+            | getattr(os, "O_NOFOLLOW", 0),
+            0o600)
         try:
             if fcntl is not None:
                 fcntl.flock(fd, fcntl.LOCK_EX)

@@ -52,11 +52,20 @@ def test_confine_absolute_inside_allowed(ws):
     assert confine_path(ws, str(target)) == target.resolve()
 
 
+def _symlink_or_skip(link_path, target, target_is_directory=False):
+    try:
+        link_path.symlink_to(target, target_is_directory=target_is_directory)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) == 1314:
+            pytest.skip("symlinks require Developer Mode on Windows")
+        raise
+
+
 def test_confine_symlink_dir_escape_blocked(ws, tmp_path):
     outside = tmp_path / "outside"
     outside.mkdir()
     (outside / "loot.txt").write_text("loot")
-    (ws / "link").symlink_to(outside, target_is_directory=True)
+    _symlink_or_skip(ws / "link", outside, target_is_directory=True)
     with pytest.raises(SafetyError):
         confine_path(ws, "link/loot.txt")
 
@@ -64,7 +73,7 @@ def test_confine_symlink_dir_escape_blocked(ws, tmp_path):
 def test_confine_symlink_file_escape_blocked(ws, tmp_path):
     outside = tmp_path / "outside.txt"
     outside.write_text("loot")
-    (ws / "link.txt").symlink_to(outside)
+    _symlink_or_skip(ws / "link.txt", outside)
     with pytest.raises(SafetyError):
         confine_path(ws, "link.txt")
 
@@ -72,7 +81,7 @@ def test_confine_symlink_file_escape_blocked(ws, tmp_path):
 def test_confine_symlink_inside_allowed(ws):
     (ws / "real").mkdir()
     (ws / "real" / "f.txt").write_text("x")
-    (ws / "alias").symlink_to(ws / "real", target_is_directory=True)
+    _symlink_or_skip(ws / "alias", ws / "real", target_is_directory=True)
     assert confine_path(ws, "alias/f.txt") == (ws / "real" / "f.txt").resolve()
 
 
@@ -383,7 +392,9 @@ def test_audit_redacts_secrets(tmp_path):
 def test_audit_file_permissions_0600(tmp_path):
     path = tmp_path / "audit.jsonl"
     AuditLog(path).log("x")
-    assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
+    if os.name == "posix":
+        assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
+    assert path.is_file()
 
 
 def test_audit_tail_missing_file(tmp_path):

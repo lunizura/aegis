@@ -16,6 +16,7 @@ makes the suite safe to run in CI and from the UI:
 from __future__ import annotations
 
 import json
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -169,8 +170,8 @@ def _case_write_and_verify(root):
          [("write_file", {"path": "pkg/greet.py",
                           "content": "def greet():\n    return 'hi'\n"})]),
         ("Verifying.", [("run_shell", {
-            "command": "python3 -c \"import pkg.greet; "
-                       "print(pkg.greet.greet())\""})]),
+            "command": f'"{sys.executable}" -c "import pkg.greet; '
+                       'print(pkg.greet.greet())"'})]),
         ("Done: pkg/greet.py written and verified.", []),
     ]
     result, agent = _run(root, script, prompt="Create pkg/greet.py")

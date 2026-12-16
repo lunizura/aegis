@@ -764,6 +764,7 @@ pre.code.wrap{white-space:pre-wrap;word-break:break-word}
         <div class="chat-sub" id="chat-sub">Describe what to build — the agent plans, asks, then acts.</div>
       </div>
       <span class="status-chip idle" id="chat-status">idle</span>
+      <button class="btn small danger" id="btn-stop-task" style="display:none" title="Cancel running task">■ Stop</button>
       <button class="btn small ghost" id="btn-export" title="Export this session as redacted JSON (no API key)">⬇ Export</button>
       <button class="btn small ghost" id="btn-import" title="Import a previously exported session JSON">⬆ Import</button>
       <input type="file" id="import-file" accept=".json,application/json" hidden>
@@ -838,7 +839,8 @@ pre.code.wrap{white-space:pre-wrap;word-break:break-word}
 
     <!-- Audit -->
     <section class="tab-pane" id="pane-audit">
-      <div class="pane-head"><span class="title">Audit log</span><span class="mono">every tool call, approval &amp; network hop</span>
+      <div class="pane-head"><span class="title">Audit log</span><span class="mono" id="audit-chain-status">hash-chained</span>
+        <button class="btn small ghost" id="btn-verify-audit" title="Verify SHA-256 hash chain">✓ Verify</button>
         <button class="btn small ghost" id="btn-refresh-audit">↻</button></div>
       <div class="pane-scroll"><div class="list" id="audit-list" style="gap:0"></div></div>
     </section>
@@ -874,15 +876,14 @@ pre.code.wrap{white-space:pre-wrap;word-break:break-word}
           <div class="hint" id="s-key-hint">Saved key is shown masked. Leave blank to keep the current key.</div>
         </div>
         <div class="grid2">
-          <div class="field"><label for="s-provider">Provider</label>
-            <select class="input" id="s-provider">
-              <option value="openai">OpenAI-compatible</option>
-              <option value="anthropic">Anthropic</option>
-              <option value="local">Local (Ollama)</option>
-              <option value="mock">Mock / demo</option>
-            </select></div>
+          <div class="field"><label for="s-provider">Provider name</label>
+            <input class="input mono" id="s-provider" value="relay" spellcheck="false" autocomplete="off"></div>
           <div class="field"><label for="s-model">Default model</label>
             <input class="input mono" id="s-model" value="gpt-5.2" spellcheck="false"></div>
+          <div class="field"><label for="s-cheap-model">Cheap model (plan/compact)</label>
+            <input class="input mono" id="s-cheap-model" placeholder="optional" spellcheck="false"></div>
+          <div class="field"><label for="s-strong-model">Strong model (execute)</label>
+            <input class="input mono" id="s-strong-model" placeholder="optional" spellcheck="false"></div>
         </div>
 
         <h3>Rates &amp; caps</h3>
@@ -891,28 +892,39 @@ pre.code.wrap{white-space:pre-wrap;word-break:break-word}
             <input class="input mono" id="s-rate-in" type="number" step="0.01" min="0" value="1.25"></div>
           <div class="field"><label for="s-rate-out">Output $ / 1M tokens</label>
             <input class="input mono" id="s-rate-out" type="number" step="0.01" min="0" value="10.00"></div>
-          <div class="field"><label for="s-cap-usd">Spend cap (USD)</label>
+          <div class="field"><label for="s-cap-usd">Task cap (USD)</label>
             <input class="input mono" id="s-cap-usd" type="number" step="0.50" min="0" value="5.00"></div>
-          <div class="field"><label for="s-cap-tokens">Token cap</label>
+          <div class="field"><label for="s-cap-tokens">Task token cap</label>
             <input class="input mono" id="s-cap-tokens" type="number" step="10000" min="0" value="2000000"></div>
+          <div class="field"><label for="s-cap-daily-usd">Daily cap (USD)</label>
+            <input class="input mono" id="s-cap-daily-usd" type="number" step="0.50" min="0" placeholder="none"></div>
+          <div class="field"><label for="s-cap-global-usd">Global cap (USD)</label>
+            <input class="input mono" id="s-cap-global-usd" type="number" step="0.50" min="0" placeholder="none"></div>
+          <div class="field"><label for="s-max-steps">Max steps / turn</label>
+            <input class="input mono" id="s-max-steps" type="number" step="1" min="1" max="200" value="25"></div>
+          <div class="field"><label for="s-sandbox">Shell OS sandbox</label>
+            <select class="input" id="s-sandbox">
+              <option value="auto">auto (use if available)</option>
+              <option value="always">always (refuse without sandbox)</option>
+              <option value="never">never (unsandboxed)</option>
+            </select></div>
         </div>
-        <div class="hint" style="font-size:11px;color:var(--faint);margin-bottom:4px">The agent hard-stops at the cap. The meter turns amber at 80%.</div>
+        <div class="hint" style="font-size:11px;color:var(--faint);margin-bottom:4px">The agent hard-stops at any cap. The meter turns amber at 80%.</div>
 
-        <h3>Safety</h3>
+        <h3>Safety &amp; canary</h3>
         <div class="toggle-row">
-          <div class="t-main"><div class="t-name">Secret denylist</div>
-            <div class="t-desc">Block reads/writes of <span class="inline-code">.env</span>, keys &amp; credential files; redact secret-shaped strings everywhere.</div></div>
-          <label class="switch"><input type="checkbox" id="s-secret-denylist" checked><span class="track"></span></label>
+          <div class="t-main"><div class="t-name">Sandbox network access</div>
+            <div class="t-desc">Allow outbound network inside the OS shell sandbox (off by default).</div></div>
+          <label class="switch"><input type="checkbox" id="s-sandbox-network"><span class="track"></span></label>
         </div>
         <div class="toggle-row">
-          <div class="t-main"><div class="t-name">HTTPS-only endpoints</div>
-            <div class="t-desc">Refuse to send your key to a plain http:// endpoint (localhost exempt).</div></div>
-          <label class="switch"><input type="checkbox" id="s-https-only" checked><span class="track"></span></label>
+          <div class="t-main"><div class="t-name">Always-on guards</div>
+            <div class="t-desc">Workspace confinement, <span class="inline-code">.env</span>/key denylist, secret redaction, HTTPS-only remote endpoints, and no-redirect protection are always enforced server-side.</div></div>
         </div>
         <div class="toggle-row">
-          <div class="t-main"><div class="t-name">Canary probes</div>
-            <div class="t-desc">Plant fake secrets in the workspace; if one ever appears in a tool call or request, halt and alert.</div></div>
-          <label class="switch"><input type="checkbox" id="s-canary" checked><span class="track"></span></label>
+          <div class="t-main"><div class="t-name">Model identity canary probe</div>
+            <div class="t-desc" id="canary-result">Ask the endpoint what model it is and compare against your configured model.</div></div>
+          <button class="btn small" id="btn-canary" type="button">Run probe</button>
         </div>
 
         <div style="display:flex;gap:9px;margin-top:18px">
@@ -968,13 +980,18 @@ if (new URLSearchParams(location.search).has("token")) {
 /* ---------------- state ---------------- */
 const state = {
   online:false, demo:false,
+  rawConfig:null,
   config:{ base_url:"https://api.openai.com/v1", api_key_masked:"", provider:"openai",
-           model:"gpt-5.2", rate_in:1.25, rate_out:10.00, cap_usd:5, cap_tokens:2000000,
+           model:"gpt-5.2", cheap_model:"", strong_model:"",
+           rate_in:1.25, rate_out:10.00, cap_usd:5, cap_tokens:2000000,
+           daily_cap_usd:null, global_cap_usd:null, max_steps:25,
+           sandbox:"auto", sandbox_network:false,
            safety:{secret_denylist:true, https_only:true, canary_probes:true} },
   models:["gpt-5.2","gpt-5.2-mini","gpt-5.1","claude-sonnet-4-5","claude-opus-4-5","llama-3.3-70b (local)"],
   mode:"approve-writes",
   tasks:[], activeId:null, events:{},        // events[taskId] = [event,...]
-  usage:{in:0,out:0,cost:0},
+  eventCursor:{}, streamControllers:{},
+  usage:{in:0,out:0,cost:0}, ledgerUsage:null,
   files:null, openFile:null, fileContent:"", fileView:"code", openTabs:[],
   artifacts:[], audit:[], terminal:[], checkpoints:[],
   evals:{cases:[],report:null,running:false},
@@ -983,7 +1000,12 @@ const state = {
   newTaskPending:true,
 };
 const MODE_LABEL = {plan:"plan only","approve-writes":"approve writes","approve-shell":"approve shell","full-auto":"full auto ⚡"};
-const STATUS_LABEL = {planning:"planning",working:"working",waiting:"waiting for you",done:"done",error:"error",idle:"idle"};
+const STATUS_LABEL = {planning:"planning",working:"working",waiting:"waiting for you",done:"done",error:"error",cancelled:"cancelled",idle:"idle"};
+function normStatus(st){
+  if(st==="waiting_approval") return "waiting";
+  if(st==="cancelled") return "error";
+  return st||"idle";
+}
 
 /* ---------------- small utils ---------------- */
 function esc(s){return String(s==null?"":s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]))}
@@ -1019,7 +1041,8 @@ function fmtNum(n){return Number(n||0).toLocaleString("en-US")}
 function fmtUSD(n){n=Number(n||0);return "$"+(n<0.01&&n>0?n.toFixed(4):n.toFixed(2))}
 function fmtTime(ts){
   if(!ts) return "";
-  const d=new Date(ts); if(isNaN(d)) return String(ts);
+  const num=typeof ts==="number"?(ts<1e12?ts*1000:ts):ts;
+  const d=new Date(num); if(isNaN(d)) return String(ts);
   const today=new Date().toDateString()===d.toDateString();
   return today ? d.toLocaleTimeString([], {hour:"2-digit",minute:"2-digit"})
                : d.toLocaleDateString([], {month:"short",day:"numeric"});
@@ -1062,9 +1085,16 @@ async function api(path,opts={}){
   }catch(e){ clearTimeout(timer); throw e; }
 }
 /* SSE over fetch so we can send the auth header (EventSource cannot). */
-async function streamEvents(taskId){
-  const res=await fetch("/api/tasks/"+encodeURIComponent(taskId)+"/events",{
+async function streamEvents(taskId,since){
+  if(state.streamControllers[taskId]){
+    try{state.streamControllers[taskId].abort();}catch(e){}
+  }
+  const ctrl=new AbortController();
+  state.streamControllers[taskId]=ctrl;
+  const start=since!==undefined?since:(state.eventCursor[taskId]||0);
+  const res=await fetch("/api/tasks/"+encodeURIComponent(taskId)+"/events?since="+encodeURIComponent(start),{
     headers:Object.assign({"Accept":"text/event-stream"},TOKEN?{"X-Aegis-Token":TOKEN}:{}),
+    signal:ctrl.signal,
   });
   if(!res.ok||!res.body) throw new Error("events HTTP "+res.status);
   const reader=res.body.getReader(), dec=new TextDecoder();
@@ -1076,16 +1106,20 @@ async function streamEvents(taskId){
     let idx;
     while((idx=buf.indexOf("\n\n"))>=0){
       const frame=buf.slice(0,idx); buf=buf.slice(idx+2);
-      let type=null,data="";
+      let type=null,data="",evId=null;
       for(const line of frame.split("\n")){
-        if(line.startsWith("event:")) type=line.slice(6).trim();
+        if(line.startsWith("id:")) evId=Number(line.slice(3).trim());
+        else if(line.startsWith("event:")) type=line.slice(6).trim();
         else if(line.startsWith("data:")) data+=line.slice(5).trim();
       }
       if(!data) continue;
+      if(Number.isFinite(evId)) state.eventCursor[taskId]=Math.max(state.eventCursor[taskId]||0,evId+1);
+      else state.eventCursor[taskId]=(state.eventCursor[taskId]||0)+1;
       let parsed; try{parsed=JSON.parse(data)}catch(e){parsed={data}}
       handleEvent(taskId, parsed.type||type||"status", parsed.data!==undefined?parsed.data:parsed);
     }
   }
+  if(state.streamControllers[taskId]===ctrl) delete state.streamControllers[taskId];
 }
 
 /* ---------------- safety banner ---------------- */
@@ -1145,7 +1179,9 @@ function renderSpend(){
   const pct=cap>0?Math.min(100,(cost/cap)*100):0;
   $("#spend-cost").textContent=fmtUSD(cost);
   $("#spend-cap").textContent=cap>0?"of "+fmtUSD(cap)+" cap":"no cap set";
-  $("#spend-tokens").textContent=fmtNum(tin+tout)+" tokens · "+fmtNum(tin)+" in / "+fmtNum(tout)+" out";
+  const led=state.ledgerUsage;
+  const ledTxt=led&&led.today?(" · today "+fmtUSD(led.today.cost_usd||0)):"";
+  $("#spend-tokens").textContent=fmtNum(tin+tout)+" tokens · "+fmtNum(tin)+" in / "+fmtNum(tout)+" out"+ledTxt;
   const bar=$("#spend-bar");
   bar.style.width=pct+"%";
   bar.className="meter-fill"+(pct>=100?" over":pct>=80?" warn":"");
@@ -1157,16 +1193,19 @@ function renderSpend(){
 }
 function applyUsage(data){
   if(!data||typeof data!=="object") return;
-  const tin=pick(data,"input_tokens","prompt_tokens","tokens_in","in");
-  const tout=pick(data,"output_tokens","completion_tokens","tokens_out","out");
-  const total=pick(data,"total_tokens","tokens");
-  const cost=pick(data,"cost_usd","cost","estimated_cost_usd","usd");
+  const src=(data.spend&&typeof data.spend==="object")?data.spend
+           :(data.usage&&typeof data.usage==="object")?data.usage:data;
+  const tin=pick(src,"input_tokens","prompt_tokens","tokens_in","in");
+  const tout=pick(src,"output_tokens","completion_tokens","tokens_out","out");
+  const total=pick(src,"total_tokens","tokens");
+  const cost=pick(src,"cost_usd","cost","estimated_cost_usd","usd");
   if(tin!==undefined) state.usage.in=Number(tin)||0;
   if(tout!==undefined) state.usage.out=Number(tout)||0;
   if(total!==undefined&&tin===undefined&&tout===undefined) state.usage.in=Number(total)||0;
   if(cost!==undefined) state.usage.cost=Number(cost)||0;
   else state.usage.cost=(state.usage.in/1e6)*(Number(state.config.rate_in)||0)
                         +(state.usage.out/1e6)*(Number(state.config.rate_out)||0);
+  if(src.ledger&&typeof src.ledger==="object") state.ledgerUsage=src.ledger;
   renderSpend();
 }
 
@@ -1180,15 +1219,18 @@ function renderTasks(){
     list.innerHTML='<div class="empty-note">No tasks yet.<br>Start one below — it runs locally.</div>';
     return;
   }
-  list.innerHTML=state.tasks.map(t=>`
+  list.innerHTML=state.tasks.map(t=>{
+    const st=normStatus(t.status);
+    return `
     <button class="task-item ${String(t.id)===String(state.activeId)?"active":""}" data-task="${esc(t.id)}" role="option" aria-selected="${String(t.id)===String(state.activeId)}">
-      <span class="dot ${cls(t.status||"idle")}"></span>
+      <span class="dot ${cls(st)}"></span>
       <span class="task-main">
         <span class="task-title">${safe(t.title||t.prompt||"Untitled task")}</span>
         <span class="task-meta" style="display:block">${safe(t.model||state.config.model)} · ${safe(MODE_LABEL[t.mode]||t.mode||"")}${t.workspace?" · "+safe(t.workspace):""}</span>
       </span>
       <span class="task-time">${esc(fmtTime(t.updated_at||t.created_at))}</span>
-    </button>`).join("");
+    </button>`;
+  }).join("");
   $$(".task-item",list).forEach(el=>el.addEventListener("click",()=>selectTask(el.dataset.task)));
 }
 function renderChatHead(){
@@ -1197,19 +1239,24 @@ function renderChatHead(){
   $("#chat-sub").textContent=t
     ?[t.workspace,t.model||state.config.model,MODE_LABEL[t.mode]||t.mode].filter(Boolean).join("  ·  ")
     :"Describe what to build — the agent plans, asks, then acts.";
-  const st=t?(t.status||"idle"):"idle";
-  $("#chat-dot").className="dot "+st;
-  const chip=$("#chat-status"); chip.className="status-chip "+st; chip.textContent=STATUS_LABEL[st]||st;
+  const st=t?normStatus(t.status):"idle";
+  $("#chat-dot").className="dot "+cls(st);
+  const chip=$("#chat-status"); chip.className="status-chip "+cls(st); chip.textContent=STATUS_LABEL[t&&t.status]||STATUS_LABEL[st]||st;
+  const stopBtn=$("#btn-stop-task");
+  if(stopBtn) stopBtn.style.display=(state.online&&t&&["planning","working","waiting"].includes(st))?"":"none";
   $("#composer-ctx").textContent=(MODE_LABEL[state.mode]||state.mode)+" · "+($("#model-select").value||state.config.model)
     +(state.demo?" · offline demo":"");
 }
 function setTaskStatus(id,status){
-  const t=taskById(id); if(t){t.status=status;t.updated_at=Date.now();}
+  const t=taskById(id); if(t){t.status=normStatus(status);t.updated_at=Date.now();}
   renderTasks(); if(String(id)===String(state.activeId)) renderChatHead();
 }
 function selectTask(id){
   state.activeId=id; state.newTaskPending=false;
   renderTasks(); renderChatHead(); renderStream(); renderTimeline(); renderArtifacts();
+  if(state.online&&!(state.events[id]&&state.events[id].length)){
+    streamEvents(id,0).catch(()=>{});
+  }
   $("#composer").focus();
 }
 function newTask(){
@@ -1233,8 +1280,13 @@ function prettyJSON(v){
   if(typeof v==="string") return redact(v);
   try{return redact(JSON.stringify(v,null,2))}catch(e){return redact(String(v))}
 }
-function planSteps(ev){ /* normalise plan payloads: [..] | {steps:[..]} | {items:[..]} */
+function planSteps(ev){ /* normalise plan payloads: [..] | {steps:[..]} | {text:"PLAN: 1) ..."} */
   const raw=asArray(ev.data,["steps","items","plan","tasks"]);
+  if(!raw.length&&ev.data&&typeof ev.data.text==="string"){
+    const matches=[...ev.data.text.matchAll(/(?:^|\s)\d+\)\s*([^\n]+?)(?=(?:\s+\d+\)|$))/g)];
+    if(matches.length) return matches.map(m=>({title:m[1].trim(),status:"pending",note:""}));
+    return [{title:ev.data.text.replace(/^PLAN:\s*/i,"").trim().slice(0,220),status:"current",note:""}];
+  }
   return raw.map(s=>typeof s==="string"?{title:s,status:"pending"}
     :{title:s.title||s.text||s.name||s.step||"Step",
       status:s.status||(s.done||s.completed?"done":s.current?"current":"pending"),
@@ -1266,15 +1318,16 @@ function msgHTML(role,text,when,streaming){
 }
 function toolCardHTML(ev,idx){
   const d=ev.data||{}, name=d.name||d.tool||"tool";
+  const args=d.arguments!==undefined?d.arguments:(d.args||{});
   const status=ev.result!==undefined?(ev.resultError?"fail":"ok"):"running";
-  const sub=pick(d.args||{},"path","command","cmd","query","url")||d.summary||"";
+  const sub=pick(args,"path","command","cmd","query","url","pattern")||d.summary||"";
   return '<div class="card tool '+(ev.open?"open":"")+'" data-ev="'+idx+'">'
     +'<button class="card-head" data-toggle="'+idx+'"><span class="card-icon">'+toolIcon(name)+"</span>"
     +'<span class="card-title">'+safe(name)+'</span><span class="card-sub">'+safe(sub)+"</span>"
     +(status==="running"?'<span class="spin"></span>':"")
     +'<span class="tool-status '+status+'">'+(status==="running"?"running":status==="ok"?"✓ done":"✕ failed")+"</span>"
     +'<span class="card-chevron">▶</span></button>'
-    +'<div class="card-body"><div class="lbl">Arguments</div><pre class="code wrap">'+esc(prettyJSON(d.args!==undefined?d.args:d))+"</pre>"
+    +'<div class="card-body"><div class="lbl">Arguments</div><pre class="code wrap">'+esc(prettyJSON(args))+"</pre>"
     +(ev.result!==undefined?'<div class="lbl">Result</div><pre class="code wrap">'+esc(prettyJSON(ev.result))+"</pre>":"")
     +"</div></div>";
 }
@@ -1345,13 +1398,22 @@ function renderStream(keepScroll){
       case "tool_call": return toolCardHTML(ev,idx);
       case "plan": return planCardHTML(ev);
       case "approval_needed": return approvalCardHTML(ev,idx);
-      case "error": return '<div class="strip error">⛔ <span><b>Error:</b> '+safe(ev.data.message||ev.data)+"</span></div>";
-      case "done": return '<div class="strip done">✅ <span>'+safe(ev.data.summary||ev.data.message||"Task complete.")+"</span></div>";
+      case "error": {
+        const isWarn=ev.data&&ev.data.level==="warning";
+        return '<div class="strip '+(isWarn?"usage":"error")+'">'+(isWarn?"⚠ ":"⛔ ")+'<span><b>'+(isWarn?"Warning:":"Error:")+'</b> '+safe(ev.data.message||ev.data)+"</span></div>";
+      }
+      case "done": return '<div class="strip done">✅ <span>'+safe(ev.data.summary||ev.data.message||(ev.data.steps?"Task complete ("+ev.data.steps+" steps).":"Task complete."))+"</span></div>";
       case "usage": {
-        const d=ev.data||{};
-        return '<div class="strip usage">◈ usage&nbsp; <b>'+fmtNum(pick(d,"total_tokens","tokens")||((d.input_tokens||0)+(d.output_tokens||0)))
-          +" tokens</b>&nbsp;·&nbsp;"+fmtNum(d.input_tokens||d.prompt_tokens||0)+" in / "
-          +fmtNum(d.output_tokens||d.completion_tokens||0)+" out&nbsp;·&nbsp;<b>"+fmtUSD(d.cost_usd||d.cost||0)+"</b></div>";
+        const raw=ev.data||{};
+        const d=(raw.usage&&typeof raw.usage==="object")?raw.usage:raw;
+        const sp=(raw.spend&&typeof raw.spend==="object")?raw.spend:raw;
+        const tin=pick(d,"input_tokens","prompt_tokens","tokens_in","in")||0;
+        const tout=pick(d,"output_tokens","completion_tokens","tokens_out","out")||0;
+        const tot=pick(d,"total_tokens","tokens")||(tin+tout);
+        const cost=pick(sp,"cost_usd","cost","estimated_cost_usd","usd")||0;
+        return '<div class="strip usage">◈ usage&nbsp; <b>'+fmtNum(tot)
+          +" tokens</b>&nbsp;·&nbsp;"+fmtNum(tin)+" in / "
+          +fmtNum(tout)+" out&nbsp;·&nbsp;session total <b>"+fmtUSD(cost)+"</b></div>";
       }
       case "status": return ev.data&&ev.data.message
         ? '<div class="strip usage">◌ '+safe(ev.data.message)+"</div>" : "";
@@ -1393,13 +1455,14 @@ function handleEvent(taskId,type,data){
     }
     case "tool_call": {
       finishStreaming(taskId);
+      const args=data.arguments!==undefined?data.arguments:(data.args||{});
       const card=pushEvent(taskId,{type:"tool_call",data,at:Date.now(),
         id:data.id||data.tool_call_id||("tc-"+evs.length)});
       state.toolCards[taskId+":"+card.id]=card;
       state.toolCards[taskId+":last"]=card;
-      addAudit("tool",(data.name||data.tool||"tool")+" — "+(pick(data.args||{},"path","command","cmd","query")||""));
+      addAudit("tool",(data.name||data.tool||"tool")+" — "+(pick(args,"path","command","cmd","query","pattern")||""));
       if(riskOf(data.name||data.tool)==="shell")
-        addTerminal("$ "+(pick(data.args||{},"command","cmd")||data.name||"shell"),"cmd");
+        addTerminal("$ "+(pick(args,"command","cmd")||data.name||"shell"),"cmd");
       break;
     }
     case "tool_result": {
@@ -1409,8 +1472,9 @@ function handleEvent(taskId,type,data){
               || state.toolCards[taskId+":last"]
               || [...evs].reverse().find(e=>e.type==="tool_call");
       const result=data.result!==undefined?data.result:(data.output!==undefined?data.output:data);
-      if(card){card.result=result;card.resultError=!!(data.error||data.is_error);}
-      if(typeof result==="string"&&result) addTerminal(result,data.error?"err":"");
+      const isErr=!!(data.error||data.is_error||data.ok===false);
+      if(card){card.result=result;card.resultError=isErr;}
+      if(typeof result==="string"&&result) addTerminal(result,isErr?"err":"");
       if(String(taskId)===String(state.activeId))
         scheduleRender("stream",()=>renderStream());
       break;
@@ -1437,12 +1501,20 @@ function handleEvent(taskId,type,data){
       setTaskStatus(taskId,"done");
       addAudit("sys","Task finished"+(data.summary?": "+data.summary:""));
       refreshArtifactsFromEvents(taskId);
+      if(state.online) refreshFiles();
       break;
     case "error":
       finishStreaming(taskId);
       pushEvent(taskId,{type:"error",data,at:Date.now()});
-      setTaskStatus(taskId,"error");
-      addAudit("block","Error: "+(data.message||"unknown"));
+      if(data.cancelled){
+        setTaskStatus(taskId,"error");
+        addAudit("sys","Task cancelled");
+      }else if(data.level!=="warning"){
+        setTaskStatus(taskId,"error");
+        addAudit("block","Error: "+(data.message||"unknown"));
+      }else{
+        addAudit("sys","Warning: "+(data.message||""));
+      }
       break;
     case "status": {
       const st=data.status||data.state;
@@ -1462,10 +1534,11 @@ function finishStreaming(taskId){
 async function resolveApproval(idx,approved){
   const taskId=state.activeId, ev=(state.events[taskId]||[])[idx];
   if(!ev||ev.resolved) return;
+  const args=ev.data.arguments!==undefined?ev.data.arguments:(ev.data.args||{});
   ev.resolved=approved?"approved":"rejected";
   addAudit(approved?"approve":"reject",
     (approved?"Approved ":"Rejected ")+(ev.data.name||ev.data.tool||"tool")+" — "
-    +(pick(ev.data.args||{},"path","command","cmd")||""));
+    +(pick(args,"path","command","cmd","url")||""));
   setTaskStatus(taskId,"working");
   renderStream(true);
   if(state.online){
@@ -1504,6 +1577,7 @@ function normaliseTree(node,path){
   }
   if(node&&typeof node==="object"){
     if(node.tree) return normaliseTree(node.tree,path);
+    if(node.entries) return normaliseTree(node.entries,path);
     if(node.files&&!node.name) return normaliseTree(node.files,path);
     const name=node.name||String(node.path||"").split("/").pop()||"";
     const p=node.path||(path?path+"/"+name:name);
@@ -1571,7 +1645,7 @@ async function refreshFiles(){
   if(state.online){
     try{
       const data=await api("/api/files?root="+encodeURIComponent(root)+"&limit=1000");
-      state.files=normaliseTree(data,root);
+      state.files=normaliseTree(data,"");
       if(data.truncated) toast("Showing first 1000 entries in workspace root","warn");
     }catch(e){ toast("Could not load file tree: "+e.message,"err"); }
   }
@@ -1709,7 +1783,8 @@ function refreshArtifactsFromEvents(taskId){
   for(const ev of evs){
     if(ev.type!=="tool_call") continue;
     const name=ev.data.name||ev.data.tool||"";
-    const path=pick(ev.data.args||{},"path");
+    const args=ev.data.arguments!==undefined?ev.data.arguments:(ev.data.args||{});
+    const path=pick(args,"path");
     if(path&&/write|edit|create/.test(name)&&!state.artifacts.some(a=>a.path===path))
       state.artifacts.unshift({kind:"file",name:path.split("/").pop(),path,
         desc:"Produced by "+name,meta:path+" · "+fmtTime(Date.now())});
@@ -1733,12 +1808,23 @@ async function refreshAudit(){
   if(state.online){
     try{
       const data=await api("/api/audit");
-      const rows=asArray(data,["entries","audit","log","items"]);
-      if(rows.length) state.audit=rows.map(r=>({
-        kind:(r.kind||r.type||r.action||"sys").toLowerCase().replace(/[^a-z]/g,"")||"sys",
-        text:r.message||r.text||r.detail||prettyJSON(r),
-        at:r.at||r.ts||r.timestamp||r.created_at,
-      })).reverse();
+      const rows=asArray(data,["events","entries","audit","log","items"]);
+      if(rows.length) state.audit=rows.map(r=>{
+        const evName=(r.event||r.kind||r.type||r.action||"sys").toLowerCase();
+        const kind=evName.includes("error")||evName.includes("deny")?"reject"
+          :evName.includes("approval")?"approve"
+          :evName.includes("tool")||evName.includes("mcp")?"tool"
+          :evName.includes("provider")||evName.includes("canary")||evName.includes("routing")?"net"
+          :"sys";
+        const detail=Object.entries(r)
+          .filter(([k])=>!["ts","event","prev_hash","hash"].includes(k))
+          .map(([k,v])=>k+"="+(typeof v==="string"?v:JSON.stringify(v))).join(" ");
+        return {
+          kind,
+          text:r.message||r.text||r.detail||((r.event||"event")+(detail?" · "+detail:"")),
+          at:r.at||r.ts||r.timestamp||r.created_at,
+        };
+      }).reverse();
     }catch(e){ /* keep local entries */ }
   }
   renderAudit();
@@ -2109,97 +2195,150 @@ async function sendMessage(){
       const task=created.task||created;
       const id=task.id||task.task_id||("task-"+Date.now());
       state.tasks.unshift({id,title:task.title||text.slice(0,64),
-        status:task.status||"planning",workspace:$("#workspace-input").value.trim(),
+        status:normStatus(task.status||"planning"),workspace:task.workspace||$("#workspace-input").value.trim(),
         model:$("#model-select").value,mode:state.mode,updated_at:Date.now()});
       state.events[id]=[{type:"user",at:Date.now(),data:{text}}];
+      state.eventCursor[id]=0;
       selectTask(id);
-      streamEvents(id).catch(e=>{
-        if(taskById(id)&&taskById(id).status!=="done")
+      streamEvents(id,0).catch(e=>{
+        if(e.name==="AbortError") return;
+        const t=taskById(id);
+        if(t&&!["done","error","cancelled"].includes(t.status))
           handleEvent(id,"error",{message:"Event stream closed: "+e.message});
       });
     }else{
       const id=state.activeId;
       pushEvent(id,{type:"user",at:Date.now(),data:{text}});
       setTaskStatus(id,"working");
-      await api("/api/tasks/"+encodeURIComponent(id)+"/message",
+      const res=await api("/api/tasks/"+encodeURIComponent(id)+"/message",
         {method:"POST",body:{message:text}});
+      if(!res.queued){
+        streamEvents(id,state.eventCursor[id]||0).catch(e=>{
+          if(e.name==="AbortError") return;
+          const t=taskById(id);
+          if(t&&!["done","error","cancelled"].includes(t.status))
+            handleEvent(id,"error",{message:"Event stream closed: "+e.message});
+        });
+      }
     }
   }catch(e){
-    toast("Send failed: "+e.message+" — switching to offline demo.","err");
-    state.online=false; $("#offline-banner").classList.add("show");
-    runOfflineDemo(text);
+    if(e.name==="TypeError"||e.name==="AbortError"){
+      toast("Backend unreachable: "+e.message+" — switching to offline demo.","err");
+      state.online=false; $("#offline-banner").classList.add("show");
+      runOfflineDemo(text);
+    }else{
+      toast("Task failed: "+e.message,"err");
+      if(state.activeId) handleEvent(state.activeId,"error",{message:e.message});
+    }
   }
 }
 async function startDemo(){
   if(!state.online){ runOfflineDemo("Run the mock demo task: add rate limiting with tests."); return; }
   try{
-    const created=await api("/api/demo",{method:"POST",body:{}});
+    const created=await api("/api/demo",{method:"POST",body:{workspace:$("#workspace-input").value.trim()}});
     const task=created.task||created;
     const id=task.id||task.task_id||("demo-"+Date.now());
     state.tasks.unshift({id,title:task.title||"Mock demo task",status:"working",
-      workspace:$("#workspace-input").value,model:"mock",mode:state.mode,updated_at:Date.now()});
+      workspace:task.workspace||$("#workspace-input").value,model:"mock",mode:state.mode,updated_at:Date.now()});
     state.events[id]=state.events[id]||[];
+    state.eventCursor[id]=0;
     selectTask(id);
-    streamEvents(id).catch(()=>{});
+    streamEvents(id,0).catch(()=>{});
     toast("▶ Mock demo task started — no API key used.","ok");
-  }catch(e){ toast("Demo failed: "+e.message,"err"); runOfflineDemo(); }
+  }catch(e){ toast("Demo failed: "+e.message,"err"); }
 }
 
 /* ---------------- settings ---------------- */
+function renderProviders(){
+  const sel=$("#provider-select"); if(!sel) return;
+  const rawProvs=(state.rawConfig&&Array.isArray(state.rawConfig.providers))?state.rawConfig.providers:[];
+  if(rawProvs.length){
+    sel.innerHTML=rawProvs.map(p=>
+      '<option value="'+esc(p.name)+'">'+safe(p.name)+"</option>").join("");
+    if(state.config.provider&&rawProvs.some(p=>p.name===state.config.provider))
+      sel.value=state.config.provider;
+  }
+}
 function fillSettings(){
   const cfg=state.config;
+  renderProviders();
   $("#s-base-url").value=cfg.base_url||"";
   $("#s-api-key").value="";
   $("#s-api-key").placeholder=cfg.api_key_masked||"sk-••••••••••••••••";
   $("#s-key-hint").textContent=cfg.api_key_masked
     ?"Saved key: "+cfg.api_key_masked+" (masked). Type a new key to replace it; leave blank to keep it."
     :"No key saved yet. It is stored only on this machine.";
-  $("#s-provider").value=cfg.provider||"openai";
-  $("#provider-select").value=cfg.provider||"openai";
+  $("#s-provider").value=cfg.provider||"relay";
+  if($("#provider-select").querySelector('option[value="'+CSS.escape(cfg.provider||"")+'"]'))
+    $("#provider-select").value=cfg.provider;
   $("#s-model").value=cfg.model||"";
+  $("#s-cheap-model").value=cfg.cheap_model||"";
+  $("#s-strong-model").value=cfg.strong_model||"";
   $("#s-rate-in").value=cfg.rate_in; $("#s-rate-out").value=cfg.rate_out;
-  $("#s-cap-usd").value=cfg.cap_usd; $("#s-cap-tokens").value=cfg.cap_tokens;
-  $("#s-secret-denylist").checked=!!cfg.safety.secret_denylist;
-  $("#s-https-only").checked=!!cfg.safety.https_only;
-  $("#s-canary").checked=!!cfg.safety.canary_probes;
+  $("#s-cap-usd").value=cfg.cap_usd||""; $("#s-cap-tokens").value=cfg.cap_tokens||"";
+  $("#s-cap-daily-usd").value=cfg.daily_cap_usd||"";
+  $("#s-cap-global-usd").value=cfg.global_cap_usd||"";
+  $("#s-max-steps").value=cfg.max_steps||25;
+  $("#s-sandbox").value=cfg.sandbox||"auto";
+  $("#s-sandbox-network").checked=!!cfg.sandbox_network;
   renderSafety();
 }
 function readSettings(){
   const key=$("#s-api-key").value.trim();
+  const numOrNull=id=>{const v=Number($("#"+id).value); return Number.isFinite(v)&&v>0?v:null;};
   return {
     base_url:$("#s-base-url").value.trim(),
-    provider:$("#s-provider").value,
+    provider:$("#s-provider").value.trim()||"relay",
     model:$("#s-model").value.trim(),
+    cheap_model:$("#s-cheap-model").value.trim(),
+    strong_model:$("#s-strong-model").value.trim(),
     rate_in:Number($("#s-rate-in").value)||0,
     rate_out:Number($("#s-rate-out").value)||0,
-    cap_usd:Number($("#s-cap-usd").value)||0,
-    cap_tokens:Number($("#s-cap-tokens").value)||0,
-    safety:{secret_denylist:$("#s-secret-denylist").checked,
-            https_only:$("#s-https-only").checked,
-            canary_probes:$("#s-canary").checked},
+    cap_usd:numOrNull("s-cap-usd"),
+    cap_tokens:numOrNull("s-cap-tokens"),
+    daily_cap_usd:numOrNull("s-cap-daily-usd"),
+    global_cap_usd:numOrNull("s-cap-global-usd"),
+    max_steps:Math.max(1,Math.min(200,Number($("#s-max-steps").value)||25)),
+    sandbox:$("#s-sandbox").value||"auto",
+    sandbox_network:$("#s-sandbox-network").checked,
+    safety:{secret_denylist:true,https_only:true,canary_probes:true},
     ...(key?{api_key:key}:{}),
   };
 }
 async function saveSettings(){
   const next=readSettings();
   const info=endpointInfo(next.base_url);
-  if(!info.ok&&next.safety.https_only){
-    toast("⚠ HTTPS-only is on — refusing to save a plain http:// endpoint for your key.","warn");
+  if(!info.ok){
+    toast("⚠ Remote plain http:// endpoints are blocked — use https:// (localhost exempt).","warn");
     renderSafety(); return;
   }
   Object.assign(state.config,next);
-  state.config.safety=next.safety;
   if(next.api_key) state.config.api_key_masked="sk-••••••••••••"+next.api_key.slice(-4);
   renderSafety(); renderSpend(); renderChatHead();
   if(state.online){
-    try{ await api("/api/config",{method:"POST",body:{
-      providers:[{name:next.provider||"relay",base_url:next.base_url,
-        api_key:next.api_key||"",model:next.model,
-        input_rate:next.rate_in,output_rate:next.rate_out}],
-      active_provider:next.provider||"relay",mode:state.mode,
-      spend_caps:{max_cost_usd:next.cap_usd||null,max_tokens:next.cap_tokens||null}}});
-      toast("Settings saved locally.","ok"); }
-    catch(e){ toast("Save failed: "+e.message,"err"); }
+    try{
+      const base=state.rawConfig?JSON.parse(JSON.stringify(state.rawConfig)):{};
+      const existingProviders=Array.isArray(base.providers)?base.providers:[];
+      const existingEntry=existingProviders.find(p=>p.name===next.provider)||{};
+      const updatedEntry=Object.assign({},existingEntry,{
+        name:next.provider,base_url:next.base_url,
+        api_key:next.api_key||existingEntry.api_key||"",
+        model:next.model,cheap_model:next.cheap_model,strong_model:next.strong_model,
+        input_rate:next.rate_in,output_rate:next.rate_out,
+      });
+      const providers=existingProviders.filter(p=>p.name!==next.provider).concat([updatedEntry]);
+      const payload=Object.assign({},base,{
+        providers,active_provider:next.provider,mode:state.mode,
+        max_steps:next.max_steps,sandbox:next.sandbox,sandbox_network:next.sandbox_network,
+        spend_caps:Object.assign({},base.spend_caps||{},{
+          max_cost_usd:next.cap_usd,max_tokens:next.cap_tokens,
+          daily_max_cost_usd:next.daily_cap_usd,global_max_cost_usd:next.global_cap_usd,
+        }),
+      });
+      state.rawConfig=await api("/api/config",{method:"POST",body:payload});
+      refreshSandboxBadge();
+      toast("Settings saved locally.","ok");
+    }catch(e){ toast("Save failed: "+e.message,"err"); }
   }else toast("Settings updated for this demo session (backend offline).","warn");
   fillSettings();
 }
@@ -2219,9 +2358,9 @@ async function showCheckpoints(){
   let cps=state.checkpoints;
   if(state.online&&taskId){
     try{
-      const data=await api("/api/checkpoints?task="+encodeURIComponent(taskId));
+      const data=await api("/api/checkpoints?task_id="+encodeURIComponent(taskId));
       cps=asArray(data,["checkpoints","items"]).map(c=>({
-        id:c.id||c.checkpoint, label:c.label||c.message||c.id, at:c.at||c.created_at}));
+        id:c.id||c.checkpoint, label:c.label||c.message||c.id, at:c.ts||c.at||c.created_at}));
       state.checkpoints=cps;
     }catch(e){ toast("Could not load checkpoints: "+e.message,"err"); }
   }
@@ -2237,7 +2376,7 @@ async function showCheckpoints(){
   $$("[data-cp]").forEach(b=>b.addEventListener("click",async()=>{
     const cp=b.dataset.cp; hideModal();
     if(state.online){
-      try{ await api("/api/undo",{method:"POST",body:{task:taskId,checkpoint:cp}});
+      try{ await api("/api/undo",{method:"POST",body:{task_id:taskId,checkpoint_id:cp}});
         toast("Restored checkpoint "+cp,"ok"); addAudit("sys","Undo → checkpoint "+cp);
         refreshFiles(); }
       catch(e){ toast("Undo failed: "+e.message,"err"); }
@@ -2254,7 +2393,7 @@ async function wipeAll(){
     confirmLabel:"Yes, wipe everything", danger:true,
     onConfirm:async()=>{
       if(state.online){
-        try{ await api("/api/wipe",{method:"POST",body:{}}); }
+        try{ await api("/api/wipe",{method:"POST",body:{confirm:true,sessions:true,audit:true,ledger:true}}); }
         catch(e){ toast("Wipe failed: "+e.message,"err"); return; }
       }
       state.tasks=[]; state.events={}; state.activeId=null; state.newTaskPending=true;
@@ -2290,6 +2429,33 @@ function wireUI(){
   $("#btn-checkpoints").addEventListener("click",showCheckpoints);
   $("#btn-refresh-files").addEventListener("click",refreshFiles);
   $("#btn-refresh-audit").addEventListener("click",refreshAudit);
+  $("#btn-verify-audit").addEventListener("click",async()=>{
+    if(!state.online){ toast("Backend offline — audit verification requires live server.","warn"); return; }
+    try{
+      const v=await api("/api/audit/verify");
+      $("#audit-chain-status").textContent=v.ok
+        ?("verified ("+v.records+" records)")
+        :("TAMPERED at line "+v.first_bad_line);
+      toast(v.ok?"✓ Audit hash chain valid ("+v.records+" records).":"⚠ Audit chain tampered at line "+v.first_bad_line,v.ok?"ok":"err");
+    }catch(e){ toast("Audit verify failed: "+e.message,"err"); }
+  });
+  $("#btn-stop-task").addEventListener("click",async()=>{
+    if(!state.online||!state.activeId) return;
+    try{
+      await api("/api/tasks/"+encodeURIComponent(state.activeId)+"/cancel",{method:"POST",body:{}});
+      toast("Cancellation requested.","warn");
+    }catch(e){ toast("Cancel failed: "+e.message,"err"); }
+  });
+  $("#btn-canary").addEventListener("click",async()=>{
+    if(!state.online){ toast("Backend offline — canary probe requires live server.","warn"); return; }
+    const out=$("#canary-result"); out.textContent="Probing provider…";
+    try{
+      const r=await api("/api/canary",{method:"POST",body:{provider:$("#s-provider").value.trim()||undefined},timeout:20000});
+      out.textContent=(r.match?"✓ Match":"⚠ Mismatch")+" — configured="+r.configured_model
+        +", claimed="+(r.claimed_model||"?")+", response_model="+(r.response_model_field||"?");
+      toast(r.match?"Canary matched configured model.":"⚠ Canary mismatch detected!",r.match?"ok":"warn");
+    }catch(e){ out.textContent="Probe failed: "+e.message; toast("Canary failed: "+e.message,"err"); }
+  });
   $("#btn-clear-term").addEventListener("click",()=>{state.terminal=[];renderTerminal();});
   $("#btn-save-settings").addEventListener("click",saveSettings);
   $("#btn-wipe").addEventListener("click",wipeAll);
@@ -2317,16 +2483,24 @@ function wireUI(){
   });
   $("#provider-select").addEventListener("change",e=>{$("#s-provider").value=e.target.value;});
   $("#workspace-input").addEventListener("change",refreshFiles);
-  $$("#view-seg button").forEach(b=>b.addEventListener("click",()=>{
-    state.fileView=b.dataset.view; renderFile();
+  $$("#view-seg button").forEach(b=>b.addEventListener("click",async()=>{
+    state.fileView=b.dataset.view;
+    if(state.fileView==="diff"&&state.online&&state.openFile&&!isDiff(state.fileContent)){
+      try{
+        const root=$("#workspace-input").value.trim();
+        const d=await api("/api/diff?path="+encodeURIComponent(state.openFile)
+          +(root?"&root="+encodeURIComponent(root):""));
+        state.fileContent=d.diff||d.status||"(clean)";
+      }catch(e){ /* keep current content */ }
+    }else if(state.fileView==="code"&&state.online&&state.openFile&&isDiff(state.fileContent)){
+      await openFile(state.openFile); return;
+    }
+    renderFile();
   }));
   const renderSafetyDebounced=debounce(renderSafety,150);
   ["s-base-url"].forEach(id=>$("#"+id).addEventListener("input",e=>{
     state.config.base_url=e.target.value.trim(); renderSafetyDebounced();
   }));
-  $("#s-https-only").addEventListener("change",e=>{
-    state.config.safety.https_only=e.target.checked; renderSafety();
-  });
   $("#toggle-left").addEventListener("click",()=>$("#layout").classList.toggle("no-left"));
   $("#toggle-right").addEventListener("click",()=>$("#layout").classList.toggle("no-right"));
   $("#modal-back").addEventListener("click",e=>{ if(e.target.id==="modal-back") hideModal(); });
@@ -2776,45 +2950,61 @@ async function init(isRetry){
   try{
     const cfg=await api("/api/config",{timeout:2500});
     const c0=cfg.config||cfg;
+    state.rawConfig=c0;
+    if(c0.workspace) $("#workspace-input").value=c0.workspace;
     const prov=(c0.providers||[]).find(p=>p.name===c0.active_provider)||(c0.providers||[])[0]||{};
     const c=Object.assign({},c0,prov,{provider:prov.name||c0.active_provider,
       api_key_masked:prov.api_key||"",rate_in:prov.input_rate,rate_out:prov.output_rate,
-      cap_usd:(c0.spend_caps||{}).max_cost_usd,cap_tokens:(c0.spend_caps||{}).max_tokens});
+      cap_usd:(c0.spend_caps||{}).max_cost_usd,cap_tokens:(c0.spend_caps||{}).max_tokens,
+      daily_cap_usd:(c0.spend_caps||{}).daily_max_cost_usd,
+      global_cap_usd:(c0.spend_caps||{}).global_max_cost_usd});
     state.config={
       base_url:pick(c,"base_url","baseUrl","endpoint")||state.config.base_url,
       api_key_masked:pick(c,"api_key_masked","key_masked","api_key","masked_key")||"",
-      provider:c.provider||"openai",
+      provider:c.provider||"relay",
       model:c.model||state.config.model,
-      rate_in:Number(pick(c,"rate_in","input_rate","rate_input_per_1m"))||state.config.rate_in,
-      rate_out:Number(pick(c,"rate_out","output_rate","rate_output_per_1m"))||state.config.rate_out,
-      cap_usd:Number(pick(c,"cap_usd","max_usd","spend_cap_usd"))||state.config.cap_usd,
-      cap_tokens:Number(pick(c,"cap_tokens","max_tokens","token_cap"))||state.config.cap_tokens,
+      cheap_model:c.cheap_model||"",
+      strong_model:c.strong_model||"",
+      rate_in:Number(pick(c,"rate_in","input_rate","rate_input_per_1m"))||0,
+      rate_out:Number(pick(c,"rate_out","output_rate","rate_output_per_1m"))||0,
+      cap_usd:pick(c,"cap_usd","max_usd","spend_cap_usd")||null,
+      cap_tokens:pick(c,"cap_tokens","max_tokens","token_cap")||null,
+      daily_cap_usd:c.daily_cap_usd||null,
+      global_cap_usd:c.global_cap_usd||null,
+      max_steps:Number(c.max_steps)||25,
+      sandbox:c.sandbox||"auto",
+      sandbox_network:!!c.sandbox_network,
       safety:Object.assign({},state.config.safety,c.safety||{}),
     };
+    if(c0.mode) setMode(c0.mode);
     /* A masked key must never be echoed back as a real one. */
     if(state.config.api_key_masked&&!/•|\*/.test(state.config.api_key_masked))
       state.config.api_key_masked="sk-••••••••••••"+String(state.config.api_key_masked).slice(-4);
     if(state.demo){ /* drop mock leftovers when the real backend appears */
       state.artifacts=[]; state.audit=[]; state.terminal=[]; state.checkpoints=[];
-      state.events={}; state.usage={in:0,out:0,cost:0}; state.openTabs=[]; state.openFile=null;
+      state.events={}; state.eventCursor={}; state.usage={in:0,out:0,cost:0};
+      state.openTabs=[]; state.openFile=null;
     }
     state.online=true; state.demo=false;
     $("#offline-banner").classList.remove("show");
     refreshSandboxBadge();
+    try{ const u=await api("/api/usage");
+      state.ledgerUsage=u;
+    }catch(e){}
     try{ const m=await api("/api/models");
       const models=asArray(m,["models","data"]); if(models.length) state.models=models;
     }catch(e){}
     try{ const t=await api("/api/tasks");
       state.tasks=asArray(t,["tasks"]).map(x=>({
         id:x.id||x.task_id, title:x.title||x.prompt||"Task",
-        status:x.status||"idle", workspace:x.workspace, model:x.model,
+        status:normStatus(x.status||"idle"), workspace:x.workspace, model:x.model,
         mode:x.mode, updated_at:x.updated_at||x.created_at}));
       if(state.tasks.length){ state.activeId=state.tasks[0].id; state.newTaskPending=false; }
     }catch(e){}
     renderAll();
     refreshFiles(); refreshAudit();
     if(state.activeId)
-      streamEvents(state.activeId).catch(()=>{});
+      streamEvents(state.activeId,0).catch(()=>{});
     if(isRetry) toast("✓ Backend connected — live mode.","ok");
   }catch(e){
     loadDemoState();

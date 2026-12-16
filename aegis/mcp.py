@@ -18,16 +18,18 @@ resources: tools only, deliberately.
 from __future__ import annotations
 
 import json
+import math
 import os
 import queue
 import re
+import signal
 import subprocess
 import threading
 import time
 from pathlib import Path
 from typing import Optional
 
-from .safety import SafetyError, redact_secrets, resolve_workspace
+from .safety import SafetyError, redact_obj, redact_secrets, resolve_workspace
 
 PROTOCOL_VERSION = "2024-11-05"
 MAX_OUTPUT_CHARS = 20_000
@@ -72,6 +74,8 @@ def validate_server_config(raw) -> dict:
         timeout = float(raw.get("timeout") or DEFAULT_TIMEOUT)
     except (TypeError, ValueError):
         raise McpError(f"MCP server {name!r}: timeout must be a number")
+    if not math.isfinite(timeout):
+        raise McpError(f"MCP server {name!r}: timeout must be finite")
     return {
         "name": name,
         "command": command,
@@ -112,6 +116,7 @@ class McpClient:
         self._next_id = 0
         self._pending: dict[int, queue.Queue] = {}
         self._lock = threading.Lock()
+        self._write_lock = threading.Lock()
         self._stderr_tail: list[str] = []
         self._broken: Optional[str] = None
 
@@ -127,12 +132,19 @@ class McpClient:
         """Spawn, handshake, list tools.  Raises McpError on failure."""
         if self._proc is not None:
             return self.tools
+        popen_kwargs: dict = {
+            "stdin": subprocess.PIPE, "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE, "cwd": self.workspace,
+            "env": self._child_env(), "text": True, "bufsize": 1,
+        }
+        if os.name == "posix":
+            popen_kwargs["start_new_session"] = True
+        elif hasattr(subprocess, "CREATE_NEW_PROCESS_GROUP"):
+            popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
         try:
             self._proc = subprocess.Popen(
                 [self.config["command"], *self.config["args"]],
-                stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE, cwd=self.workspace,
-                env=self._child_env(), text=True, bufsize=1)
+                **popen_kwargs)
         except OSError as exc:
             raise McpError(f"MCP server {self.name!r} failed to start: "
                            f"{exc}") from exc
@@ -148,9 +160,11 @@ class McpClient:
             })
             if not isinstance(result, dict):
                 raise McpError("initialize returned a non-object result")
+            raw_info = result.get("serverInfo")
+            info = raw_info if isinstance(raw_info, dict) else {}
             self.server_info = {
-                "name": (result.get("serverInfo") or {}).get("name"),
-                "version": (result.get("serverInfo") or {}).get("version"),
+                "name": info.get("name"),
+                "version": info.get("version"),
                 "protocolVersion": result.get("protocolVersion"),
             }
             self._notify("notifications/initialized", {})
@@ -182,11 +196,32 @@ class McpClient:
             try:
                 proc.wait(timeout=1)
             except subprocess.TimeoutExpired:
-                proc.kill()
+                if os.name == "posix":
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except OSError:
+                        pass
+                elif os.name == "nt":
+                    try:
+                        subprocess.run(
+                            ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                            capture_output=True, timeout=3)
+                    except (OSError, subprocess.SubprocessError):
+                        pass
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
                 try:
                     proc.wait(timeout=1)
                 except subprocess.TimeoutExpired:
                     pass
+        for stream in (proc.stdout, proc.stderr):
+            try:
+                if stream:
+                    stream.close()
+            except OSError:
+                pass
         if self.audit:
             self.audit.log("mcp_stop", server=self.name)
 
@@ -199,7 +234,10 @@ class McpClient:
     def _reader(self) -> None:
         proc = self._proc
         try:
-            for line in proc.stdout:  # type: ignore[union-attr]
+            while True:
+                line = proc.stdout.readline(2_000_000)  # type: ignore[union-attr]
+                if not line:
+                    break
                 line = line.strip()
                 if not line:
                     continue
@@ -229,21 +267,25 @@ class McpClient:
     def _stderr_drain(self) -> None:
         proc = self._proc
         try:
-            for line in proc.stderr:  # type: ignore[union-attr]
+            while True:
+                line = proc.stderr.readline(65_536)  # type: ignore[union-attr]
+                if not line:
+                    break
                 self._stderr_tail.append(line.rstrip())
                 del self._stderr_tail[:-20]
         except (OSError, ValueError):
             pass
 
     def _send(self, payload: dict) -> None:
-        if self._proc is None or self._proc.stdin is None:
-            raise McpError(f"MCP server {self.name!r} is not running")
-        try:
-            self._proc.stdin.write(json.dumps(payload) + "\n")
-            self._proc.stdin.flush()
-        except (OSError, ValueError) as exc:
-            raise McpError(f"MCP server {self.name!r} pipe broken: {exc}"
-                           + self._stderr_note()) from exc
+        with self._write_lock:
+            if self._proc is None or self._proc.stdin is None:
+                raise McpError(f"MCP server {self.name!r} is not running")
+            try:
+                self._proc.stdin.write(json.dumps(payload) + "\n")
+                self._proc.stdin.flush()
+            except (OSError, ValueError) as exc:
+                raise McpError(f"MCP server {self.name!r} pipe broken: {exc}"
+                               + self._stderr_note()) from exc
 
     def _notify(self, method: str, params: dict) -> None:
         self._send({"jsonrpc": "2.0", "method": method, "params": params})
@@ -303,7 +345,8 @@ class McpClient:
             if not isinstance(result, dict):
                 raise McpError("tools/list returned a non-object result")
             for tool in result.get("tools") or []:
-                if isinstance(tool, dict) and tool.get("name"):
+                if isinstance(tool, dict) and isinstance(tool.get("name"), str) \
+                        and tool["name"]:
                     tools.append(tool)
             cursor = result.get("nextCursor")
             if not cursor or len(tools) >= MAX_TOOLS_PER_SERVER:
@@ -326,18 +369,19 @@ class McpClient:
                                ok=False, error=str(exc)[:500],
                                arguments=redact_secrets(
                                    json.dumps(arguments or {},
-                                              default=str)[:1000],
-                                   self._secrets))
+                                              default=str)[:20_000],
+                                   self._secrets)[:1000])
             raise
         text = _render_content(result)
         is_error = bool(isinstance(result, dict) and result.get("isError"))
-        # Cap before redacting so a hostile server cannot make redaction
-        # chew on megabytes.
+        # Bound before redacting (DoS guard), redact before truncating
+        # to MAX_OUTPUT_CHARS (no partial secret leak at the cut).
+        if len(text) > MAX_OUTPUT_CHARS * 4:
+            text = text[:MAX_OUTPUT_CHARS * 4]
+        text = redact_secrets(text, self._secrets)
         truncated = len(text) > MAX_OUTPUT_CHARS
         if truncated:
             text = text[:MAX_OUTPUT_CHARS]
-        text = redact_secrets(text, self._secrets)
-        if truncated:
             text += f"\n[... truncated at {MAX_OUTPUT_CHARS} chars]"
         if self.audit:
             self.audit.log("mcp_tool_call", server=self.name, tool=tool,
@@ -345,8 +389,8 @@ class McpClient:
                            duration_ms=int((time.time() - started) * 1000),
                            output_chars=len(text),
                            arguments=redact_secrets(
-                               json.dumps(arguments or {}, default=str)[:1000],
-                               self._secrets))
+                               json.dumps(arguments or {}, default=str)[:20_000],
+                               self._secrets)[:1000])
         if is_error:
             raise McpError(text or f"MCP tool {tool!r} reported an error")
         return text
@@ -443,6 +487,10 @@ class McpManager:
             params = raw.get("inputSchema")
             if not isinstance(params, dict) or params.get("type") != "object":
                 params = {"type": "object", "properties": {}}
+            else:
+                params = redact_obj(params, self.configured_secrets)
+                if len(json.dumps(params, default=str)) > 16_384:
+                    params = {"type": "object", "properties": {}}
             description = redact_secrets(
                 str(raw.get("description") or tool_name),
                 self.configured_secrets)[:500]

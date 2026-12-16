@@ -8,16 +8,22 @@ calls to the OpenAI-compatible endpoint you configure.
 
 | Module | Responsibility |
 |---|---|
-| `aegis/safety.py` | The security primitives everything else goes through: workspace confinement (symlink-aware), secret-file denylist + session whitelist, secret redaction/masking, destructive-shell denylist, endpoint validation (HTTPS/localhost), spend tracking (80% warn, hard stop), prompt-injection detection/wrapping, append-only redacted audit log. |
-| `aegis/config.py` | Config at `~/.config/aegis/config.json` (`0600`, dir `0700`, atomic writes): providers (name, base URL, key, model, $/1M-token rates), active provider, mode, max steps, spend caps. Masking for API responses, masked-key merge on save, overwrite-then-delete wipe. |
-| `aegis/providers.py` | OpenAI-compatible client: `/chat/completions` (streaming + non-streaming) and `/models`; redirects disabled; TLS verification on; timeouts; bounded retry/backoff on 429/5xx honouring `Retry-After`; native tool-call parsing plus JSON-text fallback for models without function calling; response sanity checks; canary probe. |
-| `aegis/mock.py` | Scripted offline provider for demo mode and smoke tests. Stateless: the script step is derived from the number of tool results in history. |
-| `aegis/tools.py` | Tool executor + schemas: `read_file`, `write_file`, `edit_file`, `list_dir`, `search_code`, `run_shell`, `git_status`, `git_diff`, `web_fetch`, `todo_write`. Every path is confined and secret-checked; output is redacted and size-capped; shell env is stripped of secret-like variables. |
-| `aegis/agent.py` | The agent loop for one task: system prompt, mode-based approval gating, checkpoint snapshots before writes, spend accounting, injection-flagged tool results wrapped as untrusted data, event emission, session persistence (`0600`). |
-| `aegis/manager.py` | Multi-task manager: one thread per task, statuses, blocking approval hand-off to the UI/CLI, queued follow-up messages, completion inbox, checkpoint/undo and audit access. |
-| `aegis/server.py` | Loopback-only HTTP server: static UI, JSON API, SSE event streams. Per-run auth token on `/api/*`, loopback `Host`/`Origin` enforcement, body size cap, secret-redacted responses and logs. |
-| `aegis/cli.py` | `serve`, `run`, `config show|set-provider|wipe`. Keys come from `$AEGIS_API_KEY` or a hidden prompt, never argv. |
-| `static/index.html` | The whole UI: Agent Manager, chat timeline with plan/approval/tool cards, file tree + code/diff panes, terminal/artifacts/audit panes, spend meter, settings. |
+| `aegis/safety.py` | Security primitives: workspace confinement (symlink/hardlink-aware), secret-file denylist + session whitelist, secret redaction/masking, destructive-shell denylist, endpoint/fetch URL validation, per-task spend tracking, prompt-injection detection/wrapping, hash-chained redacted audit log. |
+| `aegis/ledger.py` | Persistent cross-task global + daily spend ledger (`0600`), fail-closed on corruption, remaining-token budget helper. |
+| `aegis/sandbox.py` | OS shell sandboxing (`bubblewrap`, `firejail`, `sandbox-exec`) with nested secret masking, network-off default, and probe validation. |
+| `aegis/context.py` | Self-calibrating token estimator, model/extractive compaction, cached repo map, confined `@file` mentions. |
+| `aegis/mcp.py` | Config-allowlisted stdio MCP client with process-group cleanup, schema redaction, output caps, and untrusted wrapping. |
+| `aegis/sessions.py` | Redacted, schema-validated `aegis-session` v1 export and read-only import. |
+| `aegis/evals.py` | 15 deterministic offline eval cases driving `AgentRunner` with `ScriptedProvider`. |
+| `aegis/config.py` | Config at `~/.config/aegis/config.json` (`0600`, dir `0700`, atomic writes): providers, routing, caps, sandbox, `web_fetch_allowlist`, MCP allowlist. |
+| `aegis/providers.py` | OpenAI-compatible client: `/chat/completions` (streaming + non-streaming, `max_tokens`, `stream_options` fallback) and `/models`; no redirects; TLS on; 429 retry; JSON-text tool fallback; sanity checks; canary probe. |
+| `aegis/mock.py` | Scripted offline provider for demo mode and smoke tests. |
+| `aegis/tools.py` | Tool executor + schemas: `read_file` (with line ranges), `write_file`, `edit_file`, `delete_file`, `list_dir`, `glob_files`, `search_code`, `run_shell`, `git_status`, `git_diff`, `web_fetch` (IP-pinned + allowlist), `todo_write`. |
+| `aegis/agent.py` | Agent loop: modes, approval diff previews, checkpoints/undo, stuck-loop breaker, model-drift detection, cancellation, session persistence (`0600`). |
+| `aegis/manager.py` | Multi-task manager: threads, approvals, cancellation, MCP lifecycle cleanup, persisted session reload on startup, inbox, audit verification. |
+| `aegis/server.py` | Loopback-only HTTP server: authenticated UI/static, JSON API, SSE streams, token/Host/Origin/CSRF checks. |
+| `aegis/cli.py` | `serve`, `run`, `usage`, `eval`, `canary`, `audit`, `config`. |
+| `static/index.html` | Single-file UI: Agent Manager, chat timeline with plan/approval/tool cards, file tree + code/diff viewer, terminal/artifacts/audit/evals/settings. |
 
 ## Task lifecycle
 

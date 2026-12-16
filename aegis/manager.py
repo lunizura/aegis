@@ -3,6 +3,8 @@ of completions and blocking approval hand-off to the UI/CLI."""
 from __future__ import annotations
 
 import copy
+import json
+import re
 import threading
 import time
 import uuid
@@ -15,7 +17,10 @@ from .config import (configured_secrets, default_config_path,
 from .ledger import SpendLedger
 from .safety import AuditLog, SafetyError, SpendTracker
 
-TERMINAL = ("done", "error")
+TERMINAL = ("done", "error", "cancelled")
+MAX_ACTIVE_TASKS = 16
+MAX_TASKS = 200
+MAX_TASK_EVENTS = 10_000
 
 
 class TaskManager:
@@ -39,6 +44,10 @@ class TaskManager:
         self.inbox: list[dict] = []   # completion notifications
 
     # -- internals ---------------------------------------------------------
+    def invalidate_config_cache(self) -> None:
+        with self._lock:
+            self._config_cache = None
+
     def _config(self) -> dict:
         if self.config is not None:
             return self.config
@@ -50,13 +59,31 @@ class TaskManager:
             mtime_ns = path.stat().st_mtime_ns
         except OSError:
             mtime_ns = None
-        cache = self._config_cache
-        if cache is not None and cache[0] == str(path) \
-                and cache[1] == mtime_ns:
-            return cache[2]
+        with self._lock:
+            cache = self._config_cache
+            if cache is not None and cache[0] == str(path) \
+                    and cache[1] == mtime_ns:
+                return cache[2]
         cfg = load_config(self.config_path)
-        self._config_cache = (str(path), mtime_ns, cfg)
+        with self._lock:
+            self._config_cache = (str(path), mtime_ns, cfg)
         return cfg
+
+    def _evict_old_tasks_locked(self) -> None:
+        if len(self._tasks) <= MAX_TASKS:
+            return
+        terminal = sorted(
+            (t for t in self._tasks.values()
+             if t.get("status") in TERMINAL and not t.get("_placeholder")),
+            key=lambda t: t.get("updated_at") or t.get("created_at") or 0)
+        for old in terminal[:max(0, len(self._tasks) - MAX_TASKS)]:
+            self._tasks.pop(old["id"], None)
+            agent = old.get("_agent")
+            if agent is not None and hasattr(agent, "close"):
+                try:
+                    agent.close()
+                except Exception:
+                    pass
 
     def _make_provider(self, cfg, provider_name, demo, audit):
         if demo:
@@ -98,6 +125,11 @@ class TaskManager:
             result = agent.run(prompt)
         except Exception as exc:  # AgentRunner already catches; belt+braces
             result = {"status": "error", "final": str(exc)}
+        finally:
+            try:
+                agent.close()
+            except Exception:
+                pass
         with self._lock:
             task["status"] = result["status"]
             task["result"] = result
@@ -114,98 +146,112 @@ class TaskManager:
     def create_task(self, prompt: str, workspace: str, mode: Optional[str] = None,
                     provider_name: Optional[str] = None, demo: bool = False,
                     max_steps: Optional[int] = None,
-                    model_override: Optional[str] = None) -> dict:
+                    model_override: Optional[str] = None,
+                    whitelist: Optional[list] = None) -> dict:
         if not prompt or not isinstance(prompt, str) \
                 or not prompt.strip():
             raise SafetyError("task prompt is required")
         if len(prompt) > 200_000:
             raise SafetyError("task prompt too large")
+        task_id = uuid.uuid4().hex[:12]
         with self._lock:
             active = sum(1 for t in self._tasks.values()
                          if t["status"] not in TERMINAL)
-        if active >= 16:
-            raise SafetyError(
-                "too many concurrent tasks (16); wait for some to finish")
-        cfg = self._config()
-        secrets = configured_secrets(cfg)
-        audit = AuditLog(self.audit_path, extra_secrets=secrets)
-        provider = self._make_provider(cfg, provider_name, demo, audit)
-        caps = cfg.get("spend_caps") or {}
-        task_id = uuid.uuid4().hex[:12]
-        task: dict = {
-            "id": task_id, "prompt": prompt, "workspace": str(workspace),
-            "mode": mode or cfg.get("mode") or "approve-writes",
-            "demo": bool(demo), "status": "planning",
-            "provider": getattr(provider, "name", None),
-            "model": getattr(provider, "model", None),
-            "model_override": model_override or None,
-            "cheap_model": getattr(provider, "cheap_model", None),
-            "strong_model": getattr(provider, "strong_model", None),
-            "created_at": time.time(), "updated_at": time.time(),
-            "events": [], "result": None, "error": None,
-            "pending_approval": None, "_queued_messages": [],
-        }
+            if active >= MAX_ACTIVE_TASKS:
+                raise SafetyError(
+                    f"too many concurrent tasks ({MAX_ACTIVE_TASKS}); "
+                    "wait for some to finish")
+            self._tasks[task_id] = {
+                "id": task_id, "prompt": prompt, "workspace": str(workspace),
+                "status": "planning", "events": [],
+                "created_at": time.time(), "updated_at": time.time(),
+                "_placeholder": True,
+            }
+        try:
+            cfg = self._config()
+            secrets = configured_secrets(cfg)
+            audit = AuditLog(self.audit_path, extra_secrets=secrets)
+            provider = self._make_provider(cfg, provider_name, demo, audit)
+            caps = cfg.get("spend_caps") or {}
+            task: dict = {
+                "id": task_id, "prompt": prompt, "workspace": str(workspace),
+                "mode": mode or cfg.get("mode") or "approve-writes",
+                "demo": bool(demo), "status": "planning",
+                "provider": getattr(provider, "name", None),
+                "model": getattr(provider, "model", None),
+                "model_override": model_override or None,
+                "cheap_model": getattr(provider, "cheap_model", None),
+                "strong_model": getattr(provider, "strong_model", None),
+                "created_at": time.time(), "updated_at": time.time(),
+                "events": [], "result": None, "error": None,
+                "pending_approval": None, "_queued_messages": [],
+            }
 
-        def on_event(event: dict) -> None:
+            def on_event(event: dict) -> None:
+                with self._lock:
+                    if len(task["events"]) < MAX_TASK_EVENTS \
+                            or event["type"] in ("done", "error"):
+                        task["events"].append(event)
+                    task["updated_at"] = time.time()
+                    if event["type"] == "approval_needed":
+                        task["status"] = "waiting_approval"
+                    elif task["status"] in ("planning", "waiting_approval") \
+                            and event["type"] in ("token", "tool_call", "plan"):
+                        task["status"] = "working"
+                    self._events_cond.notify_all()
+
+            def pending_messages() -> list:
+                with self._lock:
+                    queued, task["_queued_messages"] = task["_queued_messages"], []
+                    return queued
+
+            agent = AgentRunner(
+                provider, workspace, mode=task["mode"],
+                approval_callback=self._approval_callback(task),
+                event_callback=on_event,
+                max_steps=max_steps or cfg.get("max_steps") or 25,
+                spend_tracker=SpendTracker(max_tokens=caps.get("max_tokens"),
+                                           max_cost_usd=caps.get("max_cost_usd")),
+                audit=audit, session_dir=self.session_dir, session_id=task_id,
+                configured_secrets=secrets, whitelist=whitelist,
+                pending_messages=pending_messages,
+                # Demo usage is fake: never record it or let caps block it.
+                ledger=None if demo else SpendLedger.from_config(
+                    cfg, self.ledger_path),
+                sandbox_mode=cfg.get("sandbox") or "auto",
+                sandbox_network=bool(cfg.get("sandbox_network")),
+                web_fetch_allowlist=cfg.get("web_fetch_allowlist") or [],
+                model_override=model_override or None,
+                context_config=cfg.get("context") or {},
+                # Demo tasks never spawn MCP servers.
+                mcp_servers=None if demo else (cfg.get("mcp_servers") or []))
+            task["_agent"] = agent
             with self._lock:
-                task["events"].append(event)
-                task["updated_at"] = time.time()
-                if event["type"] == "approval_needed":
-                    task["status"] = "waiting_approval"
-                elif task["status"] in ("planning", "waiting_approval") \
-                        and event["type"] in ("token", "tool_call", "plan"):
-                    task["status"] = "working"
-                self._events_cond.notify_all()
-
-        def pending_messages() -> list:
+                self._tasks[task_id] = task
+                self._evict_old_tasks_locked()
+                pub = self._public_task_locked(task)
+            thread = threading.Thread(target=self._run_task, args=(task, prompt),
+                                      name=f"aegis-task-{task_id}", daemon=True)
+            task["_thread"] = thread
+            thread.start()
+            return pub
+        except BaseException:
             with self._lock:
-                queued, task["_queued_messages"] = task["_queued_messages"], []
-                return queued
+                cur = self._tasks.get(task_id)
+                if cur and cur.get("_placeholder"):
+                    self._tasks.pop(task_id, None)
+            raise
 
-        agent = AgentRunner(
-            provider, workspace, mode=task["mode"],
-            approval_callback=self._approval_callback(task),
-            event_callback=on_event,
-            max_steps=max_steps or cfg.get("max_steps") or 25,
-            spend_tracker=SpendTracker(max_tokens=caps.get("max_tokens"),
-                                       max_cost_usd=caps.get("max_cost_usd")),
-            audit=audit, session_dir=self.session_dir, session_id=task_id,
-            configured_secrets=secrets, pending_messages=pending_messages,
-            # Demo usage is fake: never record it or let caps block it.
-            ledger=None if demo else SpendLedger.from_config(
-                cfg, self.ledger_path),
-            sandbox_mode=cfg.get("sandbox") or "auto",
-            sandbox_network=bool(cfg.get("sandbox_network")),
-            model_override=model_override or None,
-            context_config=cfg.get("context") or {},
-            # Demo tasks never spawn MCP servers.
-            mcp_servers=None if demo else (cfg.get("mcp_servers") or []))
-        task["_agent"] = agent
-        with self._lock:
-            self._tasks[task_id] = task
-        thread = threading.Thread(target=self._run_task, args=(task, prompt),
-                                  name=f"aegis-task-{task_id}", daemon=True)
-        task["_thread"] = thread
-        thread.start()
-        return self.public_task(task)
-
-    def public_task(self, task: dict, include_events: bool = False,
-                    slim: bool = False) -> dict:
+    def _public_task_locked(self, task: dict, include_events: bool = False,
+                            slim: bool = False) -> dict:
         agent = task.get("_agent")
-        # Deep copy: callers serialise this while the task thread keeps
-        # mutating pending_approval/result/events.  Exclude events
-        # *before* copying — deepcopying the whole event history only
-        # to pop it made list_tasks O(total events) per poll.
         out = copy.deepcopy(
             {k: v for k, v in task.items()
              if not k.startswith("_")
              and (include_events or k != "events")})
         if not include_events:
-            out["event_count"] = len(task["events"])
+            out["event_count"] = len(task.get("events") or [])
         if slim:
-            # List view (polled by the UI): trim long text and skip the
-            # per-task context estimate, which scans the whole history
-            # for every task on every poll.  get_task stays complete.
             if isinstance(out.get("prompt"), str):
                 out["prompt"] = out["prompt"][:200]
             if isinstance(out.get("error"), str):
@@ -222,27 +268,37 @@ class TaskManager:
         out["mcp_servers"] = agent.mcp_status if agent else []
         return out
 
+    def public_task(self, task: dict, include_events: bool = False,
+                    slim: bool = False) -> dict:
+        with self._lock:
+            return self._public_task_locked(
+                task, include_events=include_events, slim=slim)
+
     def list_tasks(self) -> list[dict]:
         with self._lock:
-            tasks = sorted(self._tasks.values(),
-                           key=lambda t: t["created_at"], reverse=True)
-        return [self.public_task(t, slim=True) for t in tasks]
+            tasks = sorted(
+                (t for t in self._tasks.values() if not t.get("_placeholder")),
+                key=lambda t: t["created_at"], reverse=True)
+            return [self._public_task_locked(t, slim=True) for t in tasks]
 
     def get_task(self, task_id: str) -> Optional[dict]:
         with self._lock:
             task = self._tasks.get(task_id)
-        return self.public_task(task) if task else None
+            if not task or task.get("_placeholder"):
+                return None
+            return self._public_task_locked(task)
 
     def _require(self, task_id: str) -> dict:
         with self._lock:
             task = self._tasks.get(task_id)
-        if not task:
+        if not task or task.get("_placeholder"):
             raise SafetyError(f"unknown task: {task_id}")
         return task
 
     def task_workspaces(self) -> list[str]:
         with self._lock:
-            return [t["workspace"] for t in self._tasks.values()]
+            return [t["workspace"] for t in self._tasks.values()
+                    if not t.get("_placeholder") and t.get("workspace")]
 
     def get_events(self, task_id: str, since: int = 0) -> tuple[list, str]:
         task = self._require(task_id)
@@ -295,6 +351,10 @@ class TaskManager:
         if len(message) > 200_000:
             raise SafetyError("message too large")
         with self._lock:
+            if task.get("imported") or task.get("persisted"):
+                raise SafetyError(
+                    "imported/reloaded sessions are read-only; start a new "
+                    "task to continue this work")
             status = task["status"]
             if status not in TERMINAL:
                 if len(task["_queued_messages"]) >= 50:
@@ -309,6 +369,196 @@ class TaskManager:
         task["_thread"] = thread
         thread.start()
         return {"task_id": task_id, "queued": False, "status": "working"}
+
+    def cancel_task(self, task_id: str) -> dict:
+        task = self._require(task_id)
+        with self._lock:
+            if task["status"] in TERMINAL:
+                return {"task_id": task_id, "cancelled": False,
+                        "status": task["status"]}
+            agent = task.get("_agent")
+            if agent is not None and hasattr(agent, "cancel"):
+                agent.cancel()
+            task["_approval_decision"] = False
+            event = task.get("_approval_event")
+            if event:
+                event.set()
+            self._events_cond.notify_all()
+        return {"task_id": task_id, "cancelled": True, "status": "cancelling"}
+
+    def delete_task(self, task_id: str) -> dict:
+        task = self._require(task_id)
+        if task["status"] not in TERMINAL:
+            self.cancel_task(task_id)
+            thread = task.get("_thread")
+            if thread:
+                thread.join(timeout=2)
+        with self._lock:
+            removed = self._tasks.pop(task_id, None)
+            self._events_cond.notify_all()
+        if removed:
+            agent = removed.get("_agent")
+            if agent is not None and hasattr(agent, "close"):
+                try:
+                    agent.close()
+                except Exception:
+                    pass
+        if re.fullmatch(r"[A-Za-z0-9_-]{1,64}", str(task_id)):
+            try:
+                (self.session_dir / f"{task_id}.json").unlink(missing_ok=True)
+            except OSError:
+                pass
+        return {"task_id": task_id, "deleted": True}
+
+    def close_all(self) -> None:
+        with self._lock:
+            tasks = list(self._tasks.values())
+        for task in tasks:
+            agent = task.get("_agent")
+            if agent is not None:
+                if hasattr(agent, "cancel"):
+                    try:
+                        agent.cancel()
+                    except Exception:
+                        pass
+                if hasattr(agent, "close"):
+                    try:
+                        agent.close()
+                    except Exception:
+                        pass
+
+    def verify_audit(self) -> dict:
+        return AuditLog(self.audit_path).verify_chain()
+
+    def load_persisted_sessions(self, limit: int = 50) -> int:
+        """Load persisted sessions from disk as read-only tasks."""
+        if not self.session_dir.exists():
+            return 0
+        from .sessions import _ImportedAgent, validate_import
+        files = []
+        try:
+            for p in self.session_dir.iterdir():
+                if p.is_file() and p.suffix == ".json" \
+                        and not p.name.startswith(".") \
+                        and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", p.stem):
+                    try:
+                        files.append((p.stat().st_mtime, p))
+                    except OSError:
+                        continue
+        except OSError:
+            return 0
+        files.sort(key=lambda item: item[0], reverse=True)
+        loaded = 0
+        for mtime, p in files[:max(0, limit)]:
+            try:
+                raw = json.loads(p.read_text(encoding="utf-8", errors="replace"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            if not isinstance(raw, dict):
+                continue
+            sid = str(raw.get("session_id") or p.stem)
+            if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", sid):
+                continue
+            with self._lock:
+                if sid in self._tasks:
+                    continue
+            if raw.get("format") == "aegis-session":
+                try:
+                    session = validate_import(raw)
+                except SafetyError:
+                    continue
+                meta = session["task"]
+                prompt = meta["prompt"] or "Imported session"
+                status = meta["status"] if meta["status"] in TERMINAL else "done"
+                events = [dict(e, task_id=sid) for e in session["events"]]
+                task = {
+                    "id": sid, "prompt": prompt,
+                    "workspace": str(raw.get("workspace") or ""),
+                    "mode": meta["mode"], "demo": meta["demo"],
+                    "status": status, "provider": meta["provider"],
+                    "model": meta["model"],
+                    "created_at": meta["created_at"] or mtime,
+                    "updated_at": raw.get("updated_at") or mtime,
+                    "events": events,
+                    "result": {"task_id": sid, "status": status,
+                               "final": meta["final"], "steps": meta["steps"],
+                               "spend": session.get("spend"),
+                               "todos": session["todos"],
+                               "checkpoints": session["checkpoints"]},
+                    "error": meta["final"] if status == "error" else None,
+                    "pending_approval": None,
+                    "imported": bool(raw.get("imported", True)),
+                    "persisted": True,
+                    "_queued_messages": [],
+                    "_agent": _ImportedAgent(session),
+                    "_thread": None,
+                }
+            elif "session_id" in raw and isinstance(raw.get("messages"), list):
+                msgs = raw["messages"]
+                user_msgs = [m for m in msgs if isinstance(m, dict)
+                             and m.get("role") == "user"]
+                asst_msgs = [m for m in msgs if isinstance(m, dict)
+                             and m.get("role") == "assistant"]
+                prompt = (user_msgs[0].get("content") if user_msgs else "") or "Saved session"
+                final = (asst_msgs[-1].get("content") if asst_msgs else "") or ""
+                status = raw.get("status") if raw.get("status") in TERMINAL else "done"
+                updated = float(raw.get("updated_at") or mtime)
+                events = []
+                for m in msgs:
+                    if not isinstance(m, dict):
+                        continue
+                    role = m.get("role")
+                    if role == "user" and m.get("content"):
+                        events.append({"type": "user", "task_id": sid,
+                                       "ts": updated,
+                                       "text": str(m["content"])})
+                    elif role == "assistant" and m.get("content"):
+                        events.append({"type": "token", "task_id": sid,
+                                       "ts": updated,
+                                       "text": str(m["content"])})
+                events.append({"type": "done", "task_id": sid, "ts": updated,
+                               "final": final})
+                cps = [
+                    {"id": str(c.get("id") or ""), "ts": c.get("ts"),
+                     "label": str(c.get("label") or ""),
+                     "files": sorted(c["files"]) if isinstance(c.get("files"), dict)
+                     else list(c.get("files") or [])}
+                    for c in (raw.get("checkpoints") or []) if isinstance(c, dict)
+                ]
+                standin = {
+                    "messages": msgs,
+                    "checkpoints": cps,
+                    "todos": raw.get("todos") or [],
+                    "spend": raw.get("spend") or {},
+                }
+                task = {
+                    "id": sid, "prompt": str(prompt)[:2000],
+                    "workspace": str(raw.get("workspace") or ""),
+                    "mode": raw.get("mode") or "approve-writes",
+                    "demo": False, "status": status,
+                    "provider": raw.get("provider"),
+                    "model": raw.get("model"),
+                    "created_at": updated, "updated_at": updated,
+                    "events": events,
+                    "result": {"task_id": sid, "status": status,
+                               "final": final, "steps": len(asst_msgs),
+                               "spend": raw.get("spend"),
+                               "todos": raw.get("todos") or [],
+                               "checkpoints": cps},
+                    "error": final if status == "error" else None,
+                    "pending_approval": None,
+                    "persisted": True,
+                    "_queued_messages": [],
+                    "_agent": _ImportedAgent(standin),
+                    "_thread": None,
+                }
+            else:
+                continue
+            with self._lock:
+                self._tasks[sid] = task
+                self._evict_old_tasks_locked()
+            loaded += 1
+        return loaded
 
     def checkpoints(self, task_id: str) -> list[dict]:
         return self._require(task_id)["_agent"].public_checkpoints()

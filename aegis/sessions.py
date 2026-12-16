@@ -17,15 +17,17 @@ their events are display data only.
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
+import tempfile
 import time
 import uuid
 from pathlib import Path
 from typing import Optional
 
 from .config import MODES
-from .safety import SafetyError, is_secret_path, redact_secrets
+from .safety import SafetyError, is_secret_path, redact_obj
 
 EXPORT_FORMAT = "aegis-session"
 EXPORT_VERSION = 1
@@ -56,8 +58,8 @@ _DRIVE_RE = re.compile(r"^[A-Za-z]:")
 # --------------------------------------------------------------------------
 
 def _redacted(obj, secrets):
-    """Deep-copy *obj* through JSON with secrets redacted."""
-    return json.loads(redact_secrets(json.dumps(obj, default=str), secrets))
+    """Deep-copy *obj* with strings redacted safely (no JSON re-parse)."""
+    return redact_obj(obj, secrets)
 
 
 def _public_checkpoint(cp: dict) -> dict:
@@ -152,10 +154,15 @@ def _fail(message: str):
     raise SafetyError(f"invalid session import: {message}")
 
 
+_REDACTED_SENTINELS = {"***", "•••", "[REDACTED]", "[redacted]"}
+
+
 def _check_no_credentials(obj, where: str = "session") -> None:
     if isinstance(obj, dict):
         for key, value in obj.items():
             if str(key).lower() in _CREDENTIAL_KEYS and value:
+                if isinstance(value, str) and value.strip() in _REDACTED_SENTINELS:
+                    continue
                 _fail(f"credential field {key!r} in {where} "
                       "(exports never contain credentials)")
             _check_no_credentials(value, where)
@@ -322,7 +329,9 @@ def validate_import(data, *, max_bytes: int = MAX_IMPORT_BYTES) -> dict:
         if not isinstance(spend, dict):
             _fail("spend must be an object")
         spend = {k: v for k, v in spend.items()
-                 if isinstance(v, (int, float)) or v is None}
+                 if v is None or (not isinstance(v, bool)
+                                  and isinstance(v, (int, float))
+                                  and math.isfinite(v))}
 
     audit = data.get("audit")
     if audit is not None and (not isinstance(audit, list)
@@ -470,19 +479,35 @@ def import_into_manager(manager, data, *, workspace: str,
     }
     with manager._lock:
         manager._tasks[new_id] = task
+        if hasattr(manager, "_evict_old_tasks_locked"):
+            manager._evict_old_tasks_locked()
     # Persist alongside real sessions so the import survives as a record.
     try:
         session_dir = Path(manager.session_dir)
+        existed = session_dir.exists()
         session_dir.mkdir(parents=True, exist_ok=True)
+        if not existed or session_dir.name == "sessions":
+            try:
+                os.chmod(session_dir, 0o700)
+            except OSError:
+                pass
         path = session_dir / f"{new_id}.json"
         payload = {**session, "session_id": new_id,
                    "workspace": str(workspace), "imported": True,
                    "imported_from": task_meta["id"] or None,
                    "updated_at": now}
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(payload, fh, indent=2)
-        os.chmod(path, 0o600)
+        fd, tmp_name = tempfile.mkstemp(
+            dir=str(session_dir), prefix=".aegis-session-")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
+                json.dump(payload, fh, indent=2)
+            os.chmod(tmp_name, 0o600)
+            os.replace(tmp_name, path)
+        finally:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
     except OSError:
         pass  # the in-memory task is the import; disk is best-effort
     return manager.public_task(task)

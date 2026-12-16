@@ -6,6 +6,22 @@ follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Security & Hardening
+- Fixed quadratic $O(N^2)$ ReDoS in `redact_secrets`, missing `private_key` fast-path marker, and `elif` encoded-secret bypass.
+- Replaced JSON-string redaction in `AuditLog`, `server._json`, SSE streaming, and `sessions.py` with `redact_obj()` so quotes/backslashes in secret-named fields cannot corrupt JSON.
+- Closed H6 bypass where `POST /api/tasks` and `POST /api/demo` accepted workspaces outside `--workspace` (added `--allow-any-workspace` opt-in).
+- Hardened `expand_file_mentions` (hardlink/FIFO refusal, bounded reads, redaction before truncation, delimiter stripping, injection detection).
+- Hardened `SpendLedger` (non-negative/finite sanitization, per-path lock across Windows/POSIX threads, `remaining_tokens()`, shared-parent chmod guard).
+- Hardened `sandbox.py` (nested secret & `.git/config` masking, Firejail `--read-only=/` + `$HOME`-alias blacklisting, dedicated sandbox temp dir on macOS).
+- Hardened `mcp.py` (redaction before truncation, bounded line reads, write lock, `inputSchema` redaction/cap, process-group kill, env secrets in `configured_secrets`).
+- Fixed `web_fetch` query/fragment URL validation (`validate_fetch_url`), IPv6 4-tuple connect crash, proxy bypass (`ProxyHandler({})`), and added `web_fetch_allowlist`.
+- Blocked nested-paren/alternation ReDoS bypasses in `search_code`, Windows `del /f /s /q`, `.ssh/.env.example`, and `.config/gh`/`gcloud`/`.jks`/`.tfvars`/`.vault-token`.
+
+### Added & Fixed
+- Fixed live UI ↔ backend mismatches in `static/index.html` (initial workspace, `/api/checkpoints?task_id=`, `/api/undo`, `/api/wipe`, `/api/files` `entries`, `/api/audit` `events`, usage/spend meter, `tool_call.arguments`, plan parsing, warning strips, follow-up SSE resume, diff viewer, Unix-second timestamps, real canary probe button, settings preservation).
+- Fixed Windows `\r\r\n` file corruption in `ToolExecutor._atomic_write`, Windows process-tree kill, and Windows CI portability.
+- Added task cancellation (`POST /api/tasks/<id>/cancel`, UI Stop button), `DELETE /api/tasks/<id>`, `GET /api/audit/verify`, diff-preview approval cards, `max_tokens` budget capping, stuck-loop breaker, mid-task model-drift detection, persisted session reload on startup, `read_file` line ranges, `glob_files`, `delete_file`, CLI `canary`/`audit`/`config set`/`--whitelist`, and `pyproject.toml` static asset packaging.
+
 ## [0.2.0] - 2026-12-12
 
 Second pass: full security/correctness audit (see AUDIT.md),

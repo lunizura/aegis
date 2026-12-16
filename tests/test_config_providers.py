@@ -47,8 +47,10 @@ def test_config_roundtrip(tmp_path):
 def test_config_file_permissions_0600_and_dir_0700(tmp_path):
     path = tmp_path / "cfg" / "config.json"
     save_config(sample_config(), path)
-    assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
-    assert stat.S_IMODE(os.stat(path.parent).st_mode) == 0o700
+    if os.name == "posix":
+        assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
+        assert stat.S_IMODE(os.stat(path.parent).st_mode) == 0o700
+    assert path.is_file()
 
 
 def test_config_missing_file_returns_defaults(tmp_path):

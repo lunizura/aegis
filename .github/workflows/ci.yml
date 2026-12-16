@@ -9,12 +9,18 @@ permissions:
 
 jobs:
   test:
-    name: pytest (Python ${{ matrix.python-version }})
-    runs-on: ubuntu-latest
+    name: pytest (${{ matrix.os }}, Python ${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.10", "3.11", "3.12", "3.13"]
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        python-version: ["3.10", "3.12"]
+        include:
+          - os: ubuntu-latest
+            python-version: "3.11"
+          - os: ubuntu-latest
+            python-version: "3.13"
     steps:
       - uses: actions/checkout@v4
 
@@ -34,7 +40,11 @@ jobs:
       - name: Run test suite (offline)
         run: python -m pytest tests/ -q
 
+      - name: Run built-in evals (offline)
+        run: python -m aegis eval
+
       - name: Demo smoke test (mock provider, no network)
+        shell: bash
         run: |
           mkdir -p /tmp/aegis-demo-ws
           python -m aegis run "demo task" --workspace /tmp/aegis-demo-ws --demo --auto

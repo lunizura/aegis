@@ -186,7 +186,7 @@ def test_redact_obj_nested_and_non_json():
     out = redact_obj(obj, [FAKE_KEY])
     assert FAKE_KEY not in json.dumps(out)
     assert out["a"][1] == ["x", 1]          # tuple -> list, like JSON
-    assert out["n"] is None and out["p"] == "/tmp/x"
+    assert out["n"] is None and out["p"] == str(Path("/tmp/x"))
 
 
 def test_redact_large_clean_text_fast():

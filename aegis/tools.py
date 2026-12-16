@@ -21,7 +21,7 @@ from typing import Callable, Optional
 from .sandbox import plan_shell, sandbox_status
 from .safety import (SafetyError, assert_shell_allowed, check_secret_path,
                      confine_path, is_secret_path, redact_secrets,
-                     resolve_workspace, validate_endpoint)
+                     resolve_workspace, validate_fetch_url)
 
 MAX_OUTPUT_CHARS = 20_000
 MAX_READ_BYTES = 512_000
@@ -30,7 +30,7 @@ MAX_SHELL_OUTPUT_BYTES = 1_000_000
 _SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv",
               ".tox", "dist", "build", ".idea"}
 
-WRITE_TOOLS = {"write_file", "edit_file"}
+WRITE_TOOLS = {"write_file", "edit_file", "delete_file"}
 SHELL_TOOLS = {"run_shell"}
 # web_fetch always needs approval except in full-auto mode (caller decides).
 
@@ -134,6 +134,57 @@ def _regex_required_literal(query: str) -> Optional[str]:
     return best if len(best) >= 2 else None
 
 
+def _is_unsafe_regex(query: str) -> bool:
+    """Detect common catastrophic-backtracking patterns for stdlib re."""
+    if re.search(r"\([^)]*\|[^)]*\)\s*(?:[+*]|\{\d*,)", query):
+        return True
+    if re.search(r"(?:(?:\.\*|\.\+).*?){4}", query):
+        return True
+    stack: list[bool] = []
+    i = 0
+    n = len(query)
+    while i < n:
+        ch = query[i]
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if ch == "[":
+            i += 1
+            if i < n and query[i] == "]":
+                i += 1
+            while i < n and query[i] != "]":
+                if query[i] == "\\" and i + 1 < n:
+                    i += 2
+                else:
+                    i += 1
+            i += 1
+            continue
+        if ch == "(":
+            stack.append(False)
+            i += 1
+            continue
+        if ch == ")":
+            has_inner_q = stack.pop() if stack else False
+            j = i + 1
+            while j < n and query[j].isspace():
+                j += 1
+            outer_q = j < n and (
+                query[j] in "*+"
+                or (query[j] == "{"
+                    and bool(re.match(r"\{\d*,", query[j:]))))
+            if has_inner_q and outer_q:
+                return True
+            if stack and (has_inner_q or outer_q):
+                stack[-1] = True
+            i += 1
+            continue
+        if ch in "*+" or (ch == "{" and bool(re.match(r"\{\d*,", query[i:]))):
+            if stack:
+                stack[-1] = True
+        i += 1
+    return False
+
+
 def _schema(name, description, properties, required):
     return {"type": "function", "function": {
         "name": name, "description": description,
@@ -142,8 +193,11 @@ def _schema(name, description, properties, required):
 
 
 TOOL_SCHEMAS = [
-    _schema("read_file", "Read a UTF-8 text file inside the workspace.",
-            {"path": {"type": "string"}}, ["path"]),
+    _schema("read_file", "Read a UTF-8 text file inside the workspace "
+                         "(optionally specify 1-indexed start_line / end_line).",
+            {"path": {"type": "string"},
+             "start_line": {"type": "integer"},
+             "end_line": {"type": "integer"}}, ["path"]),
     _schema("write_file", "Create or overwrite a file inside the workspace.",
             {"path": {"type": "string"}, "content": {"type": "string"}},
             ["path", "content"]),
@@ -153,8 +207,13 @@ TOOL_SCHEMAS = [
              "new_text": {"type": "string"},
              "replace_all": {"type": "boolean"}},
             ["path", "old_text", "new_text"]),
+    _schema("delete_file", "Delete a regular file inside the workspace.",
+            {"path": {"type": "string"}}, ["path"]),
     _schema("list_dir", "List a directory inside the workspace.",
             {"path": {"type": "string"}}, []),
+    _schema("glob_files", "Find workspace files matching a glob pattern.",
+            {"pattern": {"type": "string"}, "path": {"type": "string"}},
+            ["pattern"]),
     _schema("search_code", "Search file contents (literal by default).",
             {"query": {"type": "string"}, "path": {"type": "string"},
              "glob": {"type": "string"}, "regex": {"type": "boolean"}},
@@ -183,7 +242,9 @@ class ToolExecutor:
                  on_before_write: Optional[Callable[[Path], None]] = None,
                  allow_web_fetch: bool = False,
                  sandbox_mode: str = "auto",
-                 sandbox_network: bool = False):
+                 sandbox_network: bool = False,
+                 web_fetch_allowlist=None,
+                 cancel_event: Optional[threading.Event] = None):
         self.workspace = resolve_workspace(workspace)
         self.whitelist = set(whitelist or ())
         self.audit = audit
@@ -192,6 +253,10 @@ class ToolExecutor:
         self.allow_web_fetch = allow_web_fetch
         self.sandbox_mode = sandbox_mode
         self.sandbox_network = bool(sandbox_network)
+        self.web_fetch_allowlist = [
+            str(h).strip().lower() for h in (web_fetch_allowlist or ())
+            if isinstance(h, str) and h.strip()]
+        self.cancel_event = cancel_event
         self.todos: list[dict] = []
 
     def sandbox_status(self) -> dict:
@@ -299,7 +364,7 @@ class ToolExecutor:
         fd, tmp_name = tempfile.mkstemp(dir=str(target.parent),
                                         prefix=".aegis-tmp-")
         try:
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
                 fh.write(content)
             if mode is not None:
                 os.chmod(tmp_name, mode)
@@ -310,7 +375,8 @@ class ToolExecutor:
             except OSError:
                 pass
 
-    def read_file(self, path: str) -> str:
+    def read_file(self, path: str, start_line: Optional[int] = None,
+                  end_line: Optional[int] = None) -> str:
         target = self._confine(path)
         check_secret_path(target, self.whitelist)
         self._check_regular_file(target, path)
@@ -321,9 +387,32 @@ class ToolExecutor:
         if b"\0" in data:
             raise SafetyError(f"binary file refused: {path}")
         text = data.decode("utf-8", "replace")
+        if start_line is not None or end_line is not None:
+            lines = text.splitlines()
+            try:
+                s = 1 if start_line is None else max(1, int(start_line))
+                e = len(lines) if end_line is None else max(s, int(end_line))
+            except (TypeError, ValueError):
+                raise SafetyError("start_line/end_line must be integers") from None
+            sliced = [f"{ln}: {lines[ln - 1]}"
+                      for ln in range(s, min(e, len(lines)) + 1)]
+            out = "\n".join(sliced) or "(empty range)"
+            if truncated and e >= len(lines):
+                out += "\n[... truncated]"
+            return out
         if truncated:
             text += "\n[... truncated]"
         return text
+
+    def delete_file(self, path: str) -> str:
+        target = self._confine(path)
+        self._check_write_target(target, path)
+        self._check_regular_file(target, path)
+        if self.on_before_write:
+            self.on_before_write(target)
+        target.unlink()
+        invalidate_search_cache(target)
+        return f"deleted {self._rel(target)}"
 
     def write_file(self, path: str, content: str) -> str:
         if not isinstance(content, str):
@@ -497,8 +586,7 @@ class ToolExecutor:
             raise SafetyError("search_code query is required")
         if len(query) > 500:
             raise SafetyError("search_code query too long")
-        if regex and re.search(r"\([^)]*[+*]\)\s*[+*]|\(\?:[^)]*[+*]\)\s*[+*]",
-                               query):
+        if regex and _is_unsafe_regex(query):
             # Classic catastrophic-backtracking shape; stdlib re has
             # no timeout, so refuse rather than hang the agent.
             raise SafetyError(
@@ -561,6 +649,13 @@ class ToolExecutor:
                 file_path = str(resolved)
             text, cached = _search_cache_get(file_path, mtime_ns, size)
             if not cached:
+                if os.name == "nt" and nlink == 0:
+                    try:
+                        nlink = os.stat(file_path).st_nlink
+                    except OSError:
+                        continue
+                    if nlink > 1:
+                        continue
                 try:
                     with open(file_path, "rb") as fh:
                         text = fh.read().decode("utf-8")
@@ -573,6 +668,13 @@ class ToolExecutor:
                 pos = text.find(query)
                 if pos == -1:
                     continue
+                if os.name == "nt" and nlink == 0:
+                    try:
+                        nlink = os.stat(file_path).st_nlink
+                    except OSError:
+                        continue
+                    if nlink > 1:
+                        continue
                 if "\r" in text:  # exotic line endings: line loop below
                     literal_file = False
                 else:
@@ -601,28 +703,72 @@ class ToolExecutor:
             rel = self._rel(Path(file_path))
             for lineno, line in enumerate(text.splitlines(), 1):
                 if pattern.search(line[:4000]):
+                    if os.name == "nt" and nlink == 0:
+                        try:
+                            nlink = os.stat(file_path).st_nlink
+                        except OSError:
+                            break
+                        if nlink > 1:
+                            break
                     hits.append(f"{rel}:{lineno}: {line.strip()[:200]}")
                     if len(hits) >= max_results:
                         return "\n".join(hits) + "\n[... more results truncated]"
         return "\n".join(hits) or "(no matches)"
 
+    def glob_files(self, pattern: str, path: str = ".") -> str:
+        if not isinstance(pattern, str) or not pattern.strip():
+            raise SafetyError("glob_files pattern is required")
+        if len(pattern) > 200:
+            raise SafetyError("glob_files pattern too long")
+        root = self._confine(path)
+        if not root.is_dir():
+            raise SafetyError(f"not a directory: {path}")
+        matches: list[str] = []
+        scanned = 0
+        for file_path, name, _mt, _sz, nlink, is_link in self._walk_files(root):
+            scanned += 1
+            if scanned > 20_000:
+                break
+            if nlink > 1 or is_secret_path(file_path):
+                continue
+            if is_link:
+                resolved = Path(file_path).resolve()
+                if resolved != self.workspace \
+                        and self.workspace not in resolved.parents:
+                    continue
+                if is_secret_path(resolved):
+                    continue
+            rel = Path(file_path).relative_to(self.workspace).as_posix()
+            if fnmatch.fnmatch(rel, pattern) or fnmatch.fnmatch(name, pattern):
+                matches.append(rel)
+                if len(matches) >= 500:
+                    matches.append("[... truncated at 500 matches]")
+                    break
+        return "\n".join(matches) or "(no matches)"
+
     # -- shell / git -------------------------------------------------------
     @staticmethod
     def _run_capped(argv, *, shell: bool, cwd, env, timeout: float,
-                    cap: int = MAX_SHELL_OUTPUT_BYTES):
+                    cap: int = MAX_SHELL_OUTPUT_BYTES,
+                    cancel_event: Optional[threading.Event] = None):
         """Run a process with bounded output and process-group kill.
 
         subprocess.run(capture_output=True) buffers without limit (a
         ``yes`` loop OOMs the harness) and its timeout kills only the
         direct child, leaving grandchildren running.  Here output is
-        drained into capped buffers and timeout/overflow kills the
+        drained into capped buffers and timeout/overflow/cancel kills the
         whole process group.  Returns (returncode, stdout, stderr,
         timed_out, truncated).
         """
-        proc = subprocess.Popen(
-            argv, shell=shell, cwd=cwd, env=env,
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            start_new_session=True)
+        popen_kwargs: dict = {
+            "shell": shell, "cwd": cwd, "env": env,
+            "stdout": subprocess.PIPE, "stderr": subprocess.PIPE,
+        }
+        if os.name == "posix":
+            popen_kwargs["start_new_session"] = True
+        elif hasattr(subprocess, "CREATE_NEW_PROCESS_GROUP"):
+            popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+        proc = subprocess.Popen(argv, **popen_kwargs)
         buffers = {"out": bytearray(), "err": bytearray()}
         overflow = threading.Event()
 
@@ -647,12 +793,16 @@ class ToolExecutor:
         for thread in threads:
             thread.start()
         timed_out = False
+        cancelled = False
         deadline = threading.Event()
         timer = threading.Timer(timeout, deadline.set)
         timer.daemon = True
         timer.start()
         try:
             while proc.poll() is None:
+                if cancel_event and cancel_event.is_set():
+                    cancelled = True
+                    break
                 if overflow.is_set():
                     break
                 if deadline.is_set():
@@ -661,10 +811,27 @@ class ToolExecutor:
                 deadline.wait(0.05)
         finally:
             timer.cancel()
-        if timed_out or overflow.is_set():
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except (OSError, AttributeError):
+        if timed_out or overflow.is_set() or cancelled:
+            if os.name == "posix":
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except (OSError, AttributeError):
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+            elif os.name == "nt":
+                try:
+                    subprocess.run(
+                        ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                        capture_output=True, timeout=3)
+                except (OSError, subprocess.SubprocessError):
+                    pass
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+            else:
                 try:
                     proc.kill()
                 except OSError:
@@ -682,6 +849,8 @@ class ToolExecutor:
 
     def run_shell(self, command: str, timeout: float = 30) -> str:
         assert_shell_allowed(command)
+        if self.cancel_event and self.cancel_event.is_set():
+            raise SafetyError("task cancelled")
         try:
             timeout = float(timeout or 30)
         except (TypeError, ValueError):
@@ -700,7 +869,10 @@ class ToolExecutor:
             header += f"\n[WARNING: {plan.warning}]"
         rc, stdout, stderr, timed_out, truncated = self._run_capped(
             plan.argv or command, shell=plan.argv is None,
-            cwd=self.workspace, env=plan.env, timeout=timeout)
+            cwd=self.workspace, env=plan.env, timeout=timeout,
+            cancel_event=self.cancel_event)
+        if self.cancel_event and self.cancel_event.is_set():
+            raise SafetyError("task cancelled")
         if timed_out:
             return f"{header}\n[timed out after {timeout}s]\n{stdout}"
         parts = [header, f"exit_code: {rc}"]
@@ -727,6 +899,7 @@ class ToolExecutor:
         argv = ["git", "--no-pager",
                 "-c", "core.fsmonitor=", "-c", "core.pager=cat",
                 "-c", "diff.external=", "-c", "core.hooksPath=/dev/null",
+                "-c", "core.quotepath=false",
                 *args]
         try:
             rc, stdout, stderr, timed_out, _trunc = self._run_capped(
@@ -743,26 +916,59 @@ class ToolExecutor:
         return self._git(["status", "--porcelain", "--branch"])
 
     def git_diff(self, path: Optional[str] = None) -> str:
-        args = ["diff", "--no-ext-diff", "--no-textconv", "HEAD"]
+        rev_check = self._git(["rev-parse", "--verify", "HEAD"])
+        has_head = not (rev_check in ("git is not installed", "git timed out")
+                        or rev_check.startswith(("fatal:", "error:")))
+        if rev_check in ("git is not installed", "git timed out"):
+            return rev_check
+        base_args = ["diff", "--no-ext-diff", "--no-textconv"]
+        if has_head:
+            base_args.append("HEAD")
         if path:
             target = self._confine(path)
             check_secret_path(target, self.whitelist)
-            args += ["--", self._rel(target)]
-            return self._git(args)
+            rel = self._rel(target)
+            if has_head:
+                return self._git([*base_args, "--", rel])
+            staged = self._git([*base_args, "--cached", "--", rel])
+            unstaged = self._git([*base_args, "--", rel])
+            parts = [p for p in (staged, unstaged) if p and p != "(clean)"]
+            return "\n".join(parts) or "(clean)"
         # Unscoped diff would happily print a tracked .env's contents;
         # diff only the changed files that are not secret-shaped.
-        names = self._git(["diff", "--name-only", "HEAD"])
-        if names in ("(clean)", "git is not installed", "git timed out") \
-                or names.startswith("fatal:"):
-            return names
-        visible = [n for n in names.splitlines()
-                   if n and not is_secret_path(n)]
-        hidden = len(names.splitlines()) - len(visible)
-        if not visible:
+        if has_head:
+            names = self._git(["diff", "--name-only", "HEAD"])
+            if names in ("(clean)", "git is not installed", "git timed out") \
+                    or names.startswith("fatal:"):
+                return names
+            raw_names = names.splitlines()
+            visible = [n for n in raw_names if n and not is_secret_path(n)]
+            hidden = len([n for n in raw_names if n]) - len(visible)
+            if not visible:
+                return "(only secret files changed; diff withheld)"
+            out = self._git([*base_args, "--", *visible])
+            if hidden:
+                out += f"\n[{hidden} secret file(s) withheld from diff]"
+            return out
+        # 0-commit repository: combine staged + unstaged diffs safely
+        outputs = []
+        hidden_total = 0
+        for extra in (["--cached"], []):
+            names = self._git(["diff", "--name-only", *extra])
+            if names == "(clean)" or names.startswith("fatal:"):
+                continue
+            raw_names = [n for n in names.splitlines() if n]
+            visible = [n for n in raw_names if not is_secret_path(n)]
+            hidden_total += len(raw_names) - len(visible)
+            if visible:
+                diff = self._git([*base_args, *extra, "--", *visible])
+                if diff and diff != "(clean)":
+                    outputs.append(diff)
+        if not outputs and hidden_total:
             return "(only secret files changed; diff withheld)"
-        out = self._git([*args, "--", *visible])
-        if hidden:
-            out += f"\n[{hidden} secret file(s) withheld from diff]"
+        out = "\n".join(outputs) or "(clean)"
+        if hidden_total:
+            out += f"\n[{hidden_total} secret file(s) withheld from diff]"
         return out
 
     # -- network / planning --------------------------------------------------
@@ -789,11 +995,17 @@ class ToolExecutor:
         import urllib.request
 
         from .providers import ProviderError, _NoRedirect
-        url = validate_endpoint(url)
+        url = validate_fetch_url(url)
         parsed = urllib.parse.urlparse(url)
         if parsed.scheme != "https":
             raise SafetyError("web_fetch requires an https URL")
-        host = parsed.hostname or ""
+        host = (parsed.hostname or "").lower()
+        if self.web_fetch_allowlist:
+            if not any(host == allowed or host.endswith("." + allowed)
+                       for allowed in self.web_fetch_allowlist):
+                raise SafetyError(
+                    f"web_fetch blocked: host {host!r} is not in "
+                    "web_fetch_allowlist")
         port = parsed.port or 443
         try:
             infos = socket.getaddrinfo(host, port, proto=socket.IPPROTO_TCP)
@@ -811,7 +1023,7 @@ class ToolExecutor:
         if not addresses:
             raise SafetyError(f"web_fetch DNS returned no addresses for {host}")
 
-        pinned = addresses[0]
+        pinned = (addresses[0][0], addresses[0][1])
         context = ssl.create_default_context()
 
         class _PinnedHTTPSConnection(http.client.HTTPSConnection):
@@ -824,8 +1036,9 @@ class ToolExecutor:
                 return self.do_open(_PinnedHTTPSConnection, req,
                                     context=context)
 
-        req = urllib.request.Request(url, headers={"User-Agent": "Aegis/0.1"})
-        opener = urllib.request.build_opener(_NoRedirect(),
+        req = urllib.request.Request(url, headers={"User-Agent": "Aegis/0.2"})
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}),
+                                             _NoRedirect(),
                                              _PinnedHTTPSHandler())
         try:
             with opener.open(req, timeout=20) as resp:

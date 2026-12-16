@@ -20,6 +20,7 @@ import json
 import mimetypes
 import secrets as _secrets
 import shutil
+import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -29,10 +30,11 @@ from urllib.parse import parse_qs, urlparse
 from .config import (configured_secrets, default_config_path, get_provider,
                      load_config, mask_config, merge_masked_keys,
                      save_config, wipe_config)
-from .ledger import SpendLedger
+from .ledger import SpendLedger, default_ledger_path
 from .manager import TERMINAL, TaskManager
 from .providers import OpenAICompatibleProvider, ProviderError
-from .safety import SafetyError, confine_path, redact_secrets
+from .safety import (AuditLog, SafetyError, confine_path, redact_obj,
+                     redact_secrets)
 from .sandbox import sandbox_status
 from .tools import ToolExecutor
 
@@ -47,22 +49,32 @@ class AegisServer(ThreadingHTTPServer):
     def __init__(self, address, handler, *, workspace, static_dir,
                  config_path=None, session_dir=None, audit_path=None,
                  ledger_path=None,
-                 auth_token=None, manager=None):
+                 auth_token=None, manager=None,
+                 allow_any_workspace: bool = False):
         super().__init__(address, handler)
         self.workspace = str(Path(workspace).expanduser().resolve())
         self.static_dir = Path(static_dir).expanduser().resolve() \
             if static_dir else None
         self.config_path = config_path
+        self.allow_any_workspace = bool(allow_any_workspace)
         self.auth_token = auth_token or _secrets.token_urlsafe(24)
         self.manager = manager or TaskManager(
             config_path=config_path, session_dir=session_dir,
             audit_path=audit_path, ledger_path=ledger_path)
+        self.manager.load_persisted_sessions()
         self.session_dir = self.manager.session_dir
         # mtime-validated caches: static bodies (plain + gzipped) and
         # the configured-secrets list used to redact every JSON reply.
         self._static_cache: dict = {}
         self._secrets_cache: tuple | None = None
+        self._cache_lock = threading.Lock()
         self._conn_semaphore = threading.BoundedSemaphore(64)
+
+    def server_close(self):
+        try:
+            self.manager.close_all()
+        finally:
+            super().server_close()
 
     def process_request(self, request, client_address):
         # Bound handler threads: a local process opening thousands of
@@ -86,16 +98,22 @@ class AegisServer(ThreadingHTTPServer):
 def make_server(port: int = 8765, workspace: str = ".", static_dir=None,
                 config_path=None, session_dir=None, audit_path=None,
                 ledger_path=None,
-                auth_token=None, manager=None) -> AegisServer:
+                auth_token=None, manager=None,
+                allow_any_workspace: bool = False) -> AegisServer:
     if static_dir is None:
-        # <repo>/static next to the aegis package, if present.
+        # <repo>/static next to the aegis package, or installed data_files.
         candidate = Path(__file__).resolve().parent.parent / "static"
+        if not candidate.is_dir():
+            installed = Path(sys.prefix) / "share" / "aegis" / "static"
+            if installed.is_dir():
+                candidate = installed
         static_dir = candidate
     return AegisServer(("127.0.0.1", port), _Handler, workspace=workspace,
                        static_dir=static_dir, config_path=config_path,
                        session_dir=session_dir, audit_path=audit_path,
                        ledger_path=ledger_path,
-                       auth_token=auth_token, manager=manager)
+                       auth_token=auth_token, manager=manager,
+                       allow_any_workspace=allow_any_workspace)
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -151,23 +169,25 @@ class _Handler(BaseHTTPRequestHandler):
             mtime_ns = path.stat().st_mtime_ns
         except OSError:
             mtime_ns = None
-        cache = self.server._secrets_cache
-        if cache is not None and cache[0] == str(path) \
-                and cache[1] == mtime_ns:
-            return cache[2]
+        with self.server._cache_lock:
+            cache = self.server._secrets_cache
+            if cache is not None and cache[0] == str(path) \
+                    and cache[1] == mtime_ns:
+                return cache[2]
         try:
             secrets = configured_secrets(
                 load_config(self.server.config_path))
         except Exception:
             secrets = []
-        self.server._secrets_cache = (str(path), mtime_ns, secrets)
+        with self.server._cache_lock:
+            self.server._secrets_cache = (str(path), mtime_ns, secrets)
         return secrets
 
     def _json(self, status, obj, extra_headers=None):
-        body = redact_secrets(
-            json.dumps(obj, default=str, separators=(",", ":")),
-            self._configured_secrets()
-            + [self.server.auth_token]).encode()
+        secrets = self._configured_secrets() + [self.server.auth_token]
+        body = json.dumps(
+            redact_obj(obj, secrets), default=str,
+            separators=(",", ":")).encode()
         self._send(status, body, extra_headers=extra_headers)
 
     def _error(self, status, message):
@@ -265,17 +285,17 @@ class _Handler(BaseHTTPRequestHandler):
         try:
             if not self._check_host():
                 return
-            if self.command not in ("GET", "POST"):
+            if self.command not in ("GET", "POST", "DELETE"):
                 return self._error(405, "method not allowed")
             if path == "/" and self.command == "GET":
                 return self._index(query)
             if path.startswith("/static/") and self.command == "GET":
                 return self._static(path[len("/static/"):], query)
             if path.startswith("/api/"):
-                # POSTs are state-changing: header token only, so the
-                # cookie alone (CSRF) can never drive them.
+                # State-changing requests (POST/DELETE): header token only,
+                # so the cookie alone (CSRF) can never drive them.
                 if not self._authed(
-                        query, header_only=self.command == "POST"):
+                        query, header_only=self.command in ("POST", "DELETE")):
                     return self._error(
                         401, "missing or wrong auth token "
                              "(X-Aegis-Token header)")
@@ -345,16 +365,18 @@ class _Handler(BaseHTTPRequestHandler):
         """File body + gzipped form, cached until mtime/size changes."""
         stat = target.stat()
         key = (str(target), replace[1] if replace else None)
-        cached = self.server._static_cache.get(key)
-        if cached is not None and cached[0] == stat.st_mtime_ns \
-                and cached[1] == stat.st_size:
-            return cached[2], cached[3]
+        with self.server._cache_lock:
+            cached = self.server._static_cache.get(key)
+            if cached is not None and cached[0] == stat.st_mtime_ns \
+                    and cached[1] == stat.st_size:
+                return cached[2], cached[3]
         body = target.read_bytes()
         if replace:
             body = body.replace(replace[0], replace[1])
         gzipped = gzip.compress(body, 6) if len(body) > 1024 else None
-        self.server._static_cache[key] = (stat.st_mtime_ns, stat.st_size,
-                                          body, gzipped)
+        with self.server._cache_lock:
+            self.server._static_cache[key] = (stat.st_mtime_ns, stat.st_size,
+                                              body, gzipped)
         return body, gzipped
 
     def _static(self, rel: str, query: dict):
@@ -385,6 +407,16 @@ class _Handler(BaseHTTPRequestHandler):
             return default
         return max(low, min(value, high))
 
+    def _task_workspace(self, requested: Optional[str]) -> str:
+        ws = (requested or "").strip() or self.server.workspace
+        resolved = Path(ws).expanduser().resolve()
+        if not self.server.allow_any_workspace:
+            base = Path(self.server.workspace)
+            if resolved != base and base not in resolved.parents:
+                raise SafetyError(
+                    "task workspace must be inside the server workspace")
+        return str(resolved)
+
     # -- API -------------------------------------------------------------------
     def _api(self, path: str, query: dict):
         method = self.command
@@ -393,14 +425,20 @@ class _Handler(BaseHTTPRequestHandler):
 
         if path == "/api/config":
             if method == "GET":
-                return self._json(200, mask_config(
-                    load_config(self.server.config_path)))
+                cfg_out = mask_config(load_config(self.server.config_path))
+                cfg_out["workspace"] = self.server.workspace
+                return self._json(200, cfg_out)
             if method == "POST":
                 existing = load_config(self.server.config_path)
                 merged = merge_masked_keys(self._body_json(), existing)
                 saved = save_config(merged, self.server.config_path)
                 manager.config = None  # force reload on next task
-                return self._json(200, mask_config(saved))
+                manager.invalidate_config_cache()
+                with self.server._cache_lock:
+                    self.server._secrets_cache = None
+                cfg_out = mask_config(saved)
+                cfg_out["workspace"] = self.server.workspace
+                return self._json(200, cfg_out)
 
         if path == "/api/models" and method == "GET":
             if (query.get("demo") or [""])[0] in ("1", "true"):
@@ -427,11 +465,15 @@ class _Handler(BaseHTTPRequestHandler):
             # daily caps as agent tasks, checked before and recorded.
             ledger = SpendLedger.from_config(cfg, manager.ledger_path)
             ledger.check_before_call()
-            report = OpenAICompatibleProvider(provider).canary_probe()
-            ledger.record(report.get("usage"), provider.get("input_rate"),
-                          provider.get("output_rate"),
-                          model=provider.get("model"),
-                          provider=provider.get("name"), task_id="canary")
+            audit = AuditLog(manager.audit_path,
+                             extra_secrets=configured_secrets(cfg))
+            report = OpenAICompatibleProvider(
+                provider, audit=audit).canary_probe()
+            ledger.record(
+                report.get("usage"), provider.get("input_rate"),
+                provider.get("output_rate"),
+                model=report.get("configured_model") or provider.get("model"),
+                provider=provider.get("name"), task_id="canary")
             return self._json(200, report)
 
         if path == "/api/tasks":
@@ -440,22 +482,25 @@ class _Handler(BaseHTTPRequestHandler):
                                         "inbox": manager.inbox[-50:]})
             if method == "POST":
                 body = self._body_json()
+                ws = self._task_workspace(body.get("workspace"))
                 task = manager.create_task(
                     prompt=body.get("prompt") or body.get("task") or "",
-                    workspace=body.get("workspace") or self.server.workspace,
+                    workspace=ws,
                     mode=body.get("mode"),
                     provider_name=body.get("provider"),
                     demo=bool(body.get("demo")),
                     max_steps=body.get("max_steps"),
                     model_override=body.get("model_override")
-                    or body.get("model"))
+                    or body.get("model"),
+                    whitelist=body.get("whitelist"))
                 return self._json(201, task)
 
         if path == "/api/demo" and method == "POST":
             body = self._body_json()
+            ws = self._task_workspace(body.get("workspace"))
             task = manager.create_task(
                 prompt=body.get("prompt") or "Demo task: create and edit demo.txt",
-                workspace=body.get("workspace") or self.server.workspace,
+                workspace=ws,
                 mode=body.get("mode") or "full-auto", demo=True)
             return self._json(201, task)
 
@@ -465,6 +510,8 @@ class _Handler(BaseHTTPRequestHandler):
                 task = manager.get_task(task_id)
                 return self._json(200, task) if task else \
                     self._error(404, f"unknown task: {task_id}")
+            if len(parts) == 3 and method == "DELETE":
+                return self._json(200, manager.delete_task(task_id))
             if len(parts) == 4 and parts[3] == "events" and method == "GET":
                 return self._events(task_id, query)
             if len(parts) == 4 and parts[3] == "approve" and method == "POST":
@@ -473,6 +520,8 @@ class _Handler(BaseHTTPRequestHandler):
                     return self._error(400, "body must include {approved: bool}")
                 return self._json(200, manager.approve(
                     task_id, bool(body["approved"]), body.get("request_id")))
+            if len(parts) == 4 and parts[3] == "cancel" and method == "POST":
+                return self._json(200, manager.cancel_task(task_id))
             if len(parts) == 4 and parts[3] == "message" and method == "POST":
                 body = self._body_json()
                 return self._json(200, manager.send_message(
@@ -584,6 +633,9 @@ class _Handler(BaseHTTPRequestHandler):
             limit = self._int_query(query, "limit", 100, 1, 1000)
             return self._json(200, {"events": manager.audit_tail(limit)})
 
+        if path == "/api/audit/verify" and method == "GET":
+            return self._json(200, manager.verify_audit())
+
         if path == "/api/wipe" and method == "POST":
             body = self._body_json()
             if body.get("confirm") is not True:
@@ -597,12 +649,24 @@ class _Handler(BaseHTTPRequestHandler):
                         or len(session_dir.parts) < 3:
                     return self._error(
                         400, "refusing to wipe suspicious session dir")
+                manager.close_all()
+                with manager._lock:
+                    manager._tasks.clear()
+                    manager.inbox.clear()
                 shutil.rmtree(session_dir, ignore_errors=True)
                 wiped["sessions"] = True
             if body.get("audit"):
                 Path(manager.audit_path).unlink(missing_ok=True)
                 wiped["audit"] = True
+            if body.get("ledger"):
+                lpath = Path(manager.ledger_path) if manager.ledger_path \
+                    else default_ledger_path()
+                lpath.unlink(missing_ok=True)
+                wiped["ledger"] = True
             manager.config = None
+            manager.invalidate_config_cache()
+            with self.server._cache_lock:
+                self.server._secrets_cache = None
             return self._json(200, {"wiped": wiped})
 
         return self._error(404, f"not found: {method} {path}")
@@ -643,9 +707,9 @@ class _Handler(BaseHTTPRequestHandler):
                     # Events are redacted at emit time; redact again
                     # here so a secret can never ride SSE even if a
                     # future event type forgets.
-                    payload = redact_secrets(
-                        json.dumps(event, default=str,
-                                   separators=(",", ":")), secrets)
+                    payload = json.dumps(
+                        redact_obj(event, secrets), default=str,
+                        separators=(",", ":"))
                     frames.append(f"id: {index}\ndata: {payload}\n\n")
                     index += 1
                 self.wfile.write("".join(frames).encode())
@@ -662,9 +726,11 @@ class _Handler(BaseHTTPRequestHandler):
 
 
 def serve(port: int = 8765, workspace: str = ".", static_dir=None,
-          config_path=None, session_dir=None) -> None:
+          config_path=None, session_dir=None,
+          allow_any_workspace: bool = False) -> None:
     server = make_server(port=port, workspace=workspace, static_dir=static_dir,
-                         config_path=config_path, session_dir=session_dir)
+                         config_path=config_path, session_dir=session_dir,
+                         allow_any_workspace=allow_any_workspace)
     url = f"http://127.0.0.1:{server.server_address[1]}/?token={server.auth_token}"
     print(f"Aegis listening on {url}", flush=True)
     print(f"Auth token (X-Aegis-Token header): {server.auth_token}", flush=True)

@@ -14,3 +14,6 @@ aegis = "aegis.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["aegis*"]
+
+[tool.setuptools.data-files]
+"share/aegis/static" = ["static/index.html"]

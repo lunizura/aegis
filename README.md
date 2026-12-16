@@ -161,8 +161,9 @@ python -m aegis config wipe          # overwrite + delete stored keys
 | `full-auto` | runs | runs | runs | Throwaway workspace, tight spend cap, you accept the risk |
 
 Denylists, confinement, redaction, and spend caps apply in **every** mode.
-Note the honest caveat: `run_shell` is not an OS sandbox — see
-[Limitations](#limitations).
+Note the honest caveat: on Linux/macOS `run_shell` uses `bwrap`/`firejail`/
+`sandbox-exec` when available (and `sandbox: always` refuses unsandboxed runs),
+while on Windows shell runs as your user — see [Limitations](#limitations).
 
 ## Grey-market safety guide
 
@@ -229,7 +230,7 @@ Honest version — Aegis is a small, single-purpose tool, not an IDE.
 | Browser / computer use | No (approval-gated text fetch only) | Yes | Limited |
 | Cost | Free; you pay your endpoint | Free tier / Google plans | Subscription |
 | Data leaving your machine | Only model calls, to the endpoint *you* chose | To Google | To Cursor / model providers |
-| Maturity | v0.1, small test suite, rough edges | Polished product | Polished product |
+| Maturity | v0.2, audited test suite, zero dependencies | Polished product | Polished product |
 
 If you have a first-party subscription and want an IDE, use Antigravity or
 Cursor. Aegis exists for the case they don't cover: a cheap relay key you
@@ -241,15 +242,21 @@ want to use with your eyes open.
 static/index.html        single-file UI (Agent Manager, chat, panes, settings)
 aegis/
   server.py              loopback HTTP API + SSE, token/Host/Origin checks
-  manager.py             parallel tasks, approval hand-off, inbox
-  agent.py               agent loop: modes, approvals, checkpoints, spend
-  tools.py               read/write/edit/search/shell/git/web/todo tools
+  manager.py             parallel tasks, approval hand-off, cancel, persistence
+  agent.py               agent loop: modes, approvals, diff previews, checkpoints, spend
+  tools.py               read/write/edit/delete/glob/search/shell/git/web/todo tools
   providers.py           OpenAI-compatible client (no redirects, retries,
-                         streaming, JSON tool-call fallback, canary)
+                         streaming, JSON tool-call fallback, canary, max_tokens)
   mock.py                scripted offline demo provider
   safety.py              confinement, denylists, redaction, spend, audit
+  ledger.py              cross-task global + daily spend ledger
+  sandbox.py             bubblewrap / firejail / sandbox-exec OS confinement
+  context.py             calibrated token estimation, compaction, repo map, @file
+  mcp.py                 config-allowlisted stdio MCP client
+  sessions.py            redacted, validated session export / import
+  evals.py               15 offline deterministic agent eval cases
   config.py              0600 config storage, masking, wipe
-  cli.py                 serve / run / config commands
+  cli.py                 serve / run / usage / eval / canary / audit / config
 ```
 
 Request flow: UI → local API (token-checked) → TaskManager thread →
@@ -278,10 +285,9 @@ See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Roadmap
 
-- Diff-preview approval cards (approve the actual patch, not just the call)
-- Session resume/replay from the UI
-- Optional allowlist of egress hosts for `web_fetch`
-- Signed release builds / pipx packaging
+- Signed release builds / Homebrew / winget formulas
+- Multi-hunk visual patch editor in approval cards
+- Optional OS-level Windows AppContainer / Job Object shell confinement
 
 ## Limitations
 

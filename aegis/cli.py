@@ -39,38 +39,48 @@ def _term_safe(text) -> str:
     return _CONTROL_CHARS.sub("", str(text or ""))
 
 
-def _print_event(event: dict) -> None:
-    type_ = event["type"]
-    if type_ == "token":
-        sys.stdout.write(_term_safe(event.get("text", "")))
-        sys.stdout.flush()
-    elif type_ == "plan":
-        print(f"\n[plan] {_term_safe(event.get('text', ''))}")
-    elif type_ == "tool_call":
-        args = json.dumps(event.get("arguments") or {}, default=str)[:200]
-        print(f"\n[tool] {_term_safe(event['tool'])} {_term_safe(args)}")
-    elif type_ == "tool_result":
-        mark = "ok" if event.get("ok") else "FAILED"
-        out = _term_safe(event.get("output") or "").strip().splitlines()
-        print(f"[result:{mark}] {out[0][:200] if out else ''}")
-    elif type_ == "usage":
-        spend = event.get("spend") or {}
-        print(f"[usage] {spend.get('total_tokens', 0)} tokens, "
-              f"${spend.get('cost_usd', 0):.4f}")
-    elif type_ == "compaction":
-        print(f"\n[compaction:{event.get('method')}] "
-              f"{event.get('before_tokens')} -> {event.get('after_tokens')} "
-              f"est. tokens, {event.get('dropped_messages')} messages "
-              "summarised")
-    elif type_ == "file_mentions":
-        print(f"\n[@file] expanded={event.get('expanded')} "
-              f"refused={[r['path'] for r in event.get('refused') or []]}")
-    elif type_ == "error":
-        print(f"[{event.get('level', 'error')}] "
-              f"{_term_safe(event.get('message', ''))}",
-              file=sys.stderr)
-    elif type_ == "done":
-        print(f"\n[done] {event.get('steps')} steps")
+def _make_event_printer():
+    state = {"streamed": False}
+
+    def printer(event: dict) -> None:
+        type_ = event["type"]
+        if type_ == "token":
+            text = _term_safe(event.get("text", ""))
+            if text:
+                state["streamed"] = True
+                sys.stdout.write(text)
+                sys.stdout.flush()
+        elif type_ == "plan":
+            if event.get("text"):
+                print(f"\n[plan] {_term_safe(event.get('text', ''))}")
+        elif type_ == "tool_call":
+            state["streamed"] = False
+            args = json.dumps(event.get("arguments") or {}, default=str)[:200]
+            print(f"\n[tool] {_term_safe(event['tool'])} {_term_safe(args)}")
+        elif type_ == "tool_result":
+            mark = "ok" if event.get("ok") else "FAILED"
+            out = _term_safe(event.get("output") or "").strip().splitlines()
+            print(f"[result:{mark}] {out[0][:200] if out else ''}")
+        elif type_ == "usage":
+            spend = event.get("spend") or {}
+            print(f"[usage] {spend.get('total_tokens', 0)} tokens, "
+                  f"${spend.get('cost_usd', 0):.4f}")
+        elif type_ == "compaction":
+            print(f"\n[compaction:{event.get('method')}] "
+                  f"{event.get('before_tokens')} -> {event.get('after_tokens')} "
+                  f"est. tokens, {event.get('dropped_messages')} messages "
+                  "summarised")
+        elif type_ == "file_mentions":
+            print(f"\n[@file] expanded={event.get('expanded')} "
+                  f"refused={[r['path'] for r in event.get('refused') or []]}")
+        elif type_ == "error":
+            print(f"[{event.get('level', 'error')}] "
+                  f"{_term_safe(event.get('message', ''))}",
+                  file=sys.stderr)
+        elif type_ == "done":
+            print(f"\n[done] {event.get('steps')} steps")
+
+    return printer, state
 
 
 def _cli_approval(request: dict) -> bool:
@@ -89,7 +99,8 @@ def _cli_approval(request: dict) -> bool:
 def cmd_serve(args) -> int:
     from .server import serve
     serve(port=args.port, workspace=args.workspace,
-          static_dir=args.static_dir, config_path=args.config)
+          static_dir=args.static_dir, config_path=args.config,
+          allow_any_workspace=bool(getattr(args, "allow_any_workspace", False)))
     return 0
 
 
@@ -113,21 +124,24 @@ def cmd_run(args) -> int:
     mode = "full-auto" if args.auto else (args.mode or cfg.get("mode")
                                           or "approve-writes")
     caps = cfg.get("spend_caps") or {}
+    printer, print_state = _make_event_printer()
     agent = AgentRunner(
         provider, args.workspace, mode=mode,
         approval_callback=None if mode == "full-auto" else _cli_approval,
-        event_callback=_print_event,
+        event_callback=printer,
         max_steps=args.max_steps or cfg.get("max_steps") or 25,
         spend_tracker=SpendTracker(max_tokens=caps.get("max_tokens"),
                                    max_cost_usd=caps.get("max_cost_usd")),
         audit=audit, session_dir=args.session_dir,
         configured_secrets=secrets,
+        whitelist=getattr(args, "whitelist", None),
         ledger=None if args.demo else SpendLedger.from_config(
             cfg, getattr(args, "ledger", None)),
         sandbox_mode=getattr(args, "sandbox", None) or cfg.get("sandbox")
         or "auto",
         sandbox_network=bool(getattr(args, "sandbox_network", False)
                              or cfg.get("sandbox_network")),
+        web_fetch_allowlist=cfg.get("web_fetch_allowlist") or [],
         model_override=getattr(args, "model", None),
         context_config=cfg.get("context") or {},
         mcp_servers=None if args.demo else (cfg.get("mcp_servers") or []))
@@ -135,8 +149,10 @@ def cmd_run(args) -> int:
         result = agent.run(args.task)
     finally:
         agent.close()  # stop any MCP server subprocesses
-    if result["final"]:
+    if result["final"] and not print_state["streamed"]:
         print(_term_safe(result["final"]))
+    elif print_state["streamed"]:
+        print()
     print(f"status={result['status']} steps={result['steps']} "
           f"tokens={result['spend']['total_tokens']} "
           f"cost=${result['spend']['cost_usd']:.4f} "
@@ -185,7 +201,72 @@ def cmd_eval(args) -> int:
     return 0 if report["failed"] == 0 else 1
 
 
+def cmd_canary(args) -> int:
+    """Run the canary model-identity probe against the configured provider."""
+    from .ledger import SpendLedger
+    from .mock import MockProvider
+    from .providers import OpenAICompatibleProvider
+    if args.demo:
+        report = MockProvider().canary_probe()
+    else:
+        cfg = load_config(args.config)
+        secrets = configured_secrets(cfg)
+        audit = AuditLog(default_data_dir() / "audit.jsonl",
+                         extra_secrets=secrets)
+        provider_cfg = get_provider(cfg, args.provider)
+        if not provider_cfg:
+            print("No provider configured.", file=sys.stderr)
+            return 2
+        ledger = SpendLedger.from_config(cfg, getattr(args, "ledger", None))
+        ledger.check_before_call()
+        report = OpenAICompatibleProvider(
+            provider_cfg, audit=audit).canary_probe()
+        ledger.record(
+            report.get("usage"), provider_cfg.get("input_rate"),
+            provider_cfg.get("output_rate"),
+            model=report.get("configured_model") or provider_cfg.get("model"),
+            provider=provider_cfg.get("name"), task_id="canary")
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        status = "MATCH" if report.get("match") else "MISMATCH"
+        print(f"canary: {status} | configured={report.get('configured_model')} "
+              f"claimed={_term_safe(report.get('claimed_model'))} "
+              f"response_model={_term_safe(report.get('response_model_field'))}")
+        for w in report.get("warnings") or []:
+            print(f"  warning: {_term_safe(w)}")
+    return 0 if report.get("match") else 1
+
+
+def cmd_audit(args) -> int:
+    """Inspect or verify the SHA-256 hash-chained audit log."""
+    import shutil
+    from pathlib import Path
+    audit_path = Path(args.audit_path) if getattr(args, "audit_path", None) \
+        else default_data_dir() / "audit.jsonl"
+    cfg = load_config(args.config)
+    log = AuditLog(audit_path, extra_secrets=configured_secrets(cfg))
+    if args.verify:
+        verdict = log.verify_chain()
+        if args.json:
+            print(json.dumps(verdict, indent=2))
+        else:
+            state = "OK" if verdict["ok"] else f"TAMPERED (line {verdict['first_bad_line']})"
+            print(f"Audit chain {audit_path}: {state} "
+                  f"({verdict['records']} records, {verdict['legacy']} legacy)")
+        return 0 if verdict["ok"] else 1
+    events = log.tail(args.tail)
+    if args.json:
+        print(json.dumps({"events": events}, indent=2))
+    else:
+        for ev in events:
+            print(f"{ev.get('ts')} [{_term_safe(ev.get('event'))}] "
+                  f"{_term_safe(json.dumps({k: v for k, v in ev.items() if k not in ('ts', 'event', 'prev_hash', 'hash')}, default=str))}")
+    return 0
+
+
 def cmd_config(args) -> int:
+    import shutil
     action = args.config_action or "show"
     if action == "show":
         print(json.dumps(mask_config(load_config(args.config)), indent=2))
@@ -196,21 +277,70 @@ def cmd_config(args) -> int:
             if answer.strip().lower() not in ("y", "yes"):
                 print("Aborted.")
                 return 1
-        print("Config wiped." if wipe_config(args.config)
-              else "No config file existed.")
+        wiped = wipe_config(args.config)
+        data_dir = default_data_dir()
+        if args.all or args.sessions:
+            shutil.rmtree(data_dir / "sessions", ignore_errors=True)
+        if args.all or args.audit:
+            (data_dir / "audit.jsonl").unlink(missing_ok=True)
+        if args.all or args.ledger:
+            (data_dir / "spend-ledger.jsonl").unlink(missing_ok=True)
+        print("Config wiped." if wiped else "No config file existed.")
+        return 0
+    if action == "set":
+        cfg = load_config(args.config)
+        if getattr(args, "mode", None) is not None:
+            cfg["mode"] = args.mode
+        if getattr(args, "sandbox", None) is not None:
+            cfg["sandbox"] = args.sandbox
+        if getattr(args, "sandbox_network", None) is not None:
+            cfg["sandbox_network"] = args.sandbox_network == "on"
+        if getattr(args, "max_steps", None) is not None:
+            cfg["max_steps"] = args.max_steps
+        caps = cfg.setdefault("spend_caps", {})
+        for attr, key in (("max_tokens", "max_tokens"),
+                          ("max_cost_usd", "max_cost_usd"),
+                          ("daily_max_tokens", "daily_max_tokens"),
+                          ("daily_max_cost_usd", "daily_max_cost_usd"),
+                          ("global_max_tokens", "global_max_tokens"),
+                          ("global_max_cost_usd", "global_max_cost_usd")):
+            val = getattr(args, attr, None)
+            if val is not None:
+                caps[key] = None if val <= 0 else val
+        saved = save_config(cfg, args.config)
+        print(json.dumps(mask_config(saved), indent=2))
         return 0
     if action == "set-provider":
         cfg = load_config(args.config)
         api_key = os.environ.get("AEGIS_API_KEY") or ""
         if not api_key and not args.no_key_prompt:
             api_key = getpass.getpass("API key (hidden, blank to keep): ")
-        provider = {"name": args.name, "base_url": args.base_url,
-                    "api_key": api_key, "model": args.model,
-                    "input_rate": args.input_rate,
-                    "output_rate": args.output_rate}
         existing = [p for p in cfg["providers"] if p["name"] == args.name]
-        if existing and not api_key:
-            provider["api_key"] = existing[0]["api_key"]
+        base = dict(existing[0]) if existing else {}
+        provider = {
+            "name": args.name,
+            "base_url": args.base_url or base.get("base_url", ""),
+            "api_key": api_key or base.get("api_key", ""),
+            "model": args.model or base.get("model", ""),
+            "cheap_model": (args.cheap_model
+                            if getattr(args, "cheap_model", None) is not None
+                            else base.get("cheap_model", "")),
+            "strong_model": (args.strong_model
+                             if getattr(args, "strong_model", None) is not None
+                             else base.get("strong_model", "")),
+            "input_rate": (args.input_rate if args.input_rate is not None
+                           else base.get("input_rate", 0.0)),
+            "output_rate": (args.output_rate if args.output_rate is not None
+                            else base.get("output_rate", 0.0)),
+            "cheap_input_rate": (
+                args.cheap_input_rate
+                if getattr(args, "cheap_input_rate", None) is not None
+                else base.get("cheap_input_rate", 0.0)),
+            "cheap_output_rate": (
+                args.cheap_output_rate
+                if getattr(args, "cheap_output_rate", None) is not None
+                else base.get("cheap_output_rate", 0.0)),
+        }
         cfg["providers"] = [p for p in cfg["providers"]
                             if p["name"] != args.name] + [provider]
         cfg["active_provider"] = args.name
@@ -239,6 +369,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--port", type=_port_number, default=8765)
     p.add_argument("--workspace", default=".")
     p.add_argument("--static-dir", default=None)
+    p.add_argument("--allow-any-workspace", action="store_true",
+                   help="allow tasks outside the server workspace")
     p.add_argument("--config", default=argparse.SUPPRESS)
     p.set_defaults(func=cmd_serve)
 
@@ -255,6 +387,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="per-task model override (beats cheap/strong routing)")
     p.add_argument("--max-steps", type=int, default=None)
     p.add_argument("--session-dir", default=None)
+    p.add_argument("--whitelist", action="append", default=None,
+                   help="explicitly allow reading a secret file for this run")
     p.add_argument("--sandbox", choices=["auto", "always", "never"],
                    default=None,
                    help="OS sandbox for shell (default: config, auto)")
@@ -264,6 +398,23 @@ def build_parser() -> argparse.ArgumentParser:
                    help="spend ledger path (default: data dir)")
     p.add_argument("--config", default=argparse.SUPPRESS)
     p.set_defaults(func=cmd_run)
+
+    p = sub.add_parser("canary", help="probe the active provider's claimed model")
+    p.add_argument("--provider", default=None)
+    p.add_argument("--demo", action="store_true")
+    p.add_argument("--json", action="store_true")
+    p.add_argument("--ledger", default=None)
+    p.add_argument("--config", default=argparse.SUPPRESS)
+    p.set_defaults(func=cmd_canary)
+
+    p = sub.add_parser("audit", help="inspect or verify the audit log")
+    p.add_argument("--verify", action="store_true",
+                   help="verify SHA-256 hash chain integrity")
+    p.add_argument("--tail", type=int, default=50)
+    p.add_argument("--json", action="store_true")
+    p.add_argument("--audit-path", default=None)
+    p.add_argument("--config", default=argparse.SUPPRESS)
+    p.set_defaults(func=cmd_audit)
 
     p = sub.add_parser("usage", help="show cross-task spend ledger "
                                      "(today + global vs caps)")
@@ -291,19 +442,39 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--config", default=argparse.SUPPRESS)
     p.set_defaults(func=cmd_eval)
 
-    p = sub.add_parser("config", help="show / set-provider / wipe config")
+    p = sub.add_parser("config", help="show / set-provider / set / wipe config")
     p.add_argument("config_action", nargs="?",
-                   choices=["show", "set-provider", "wipe"], default="show")
+                   choices=["show", "set-provider", "set", "wipe"],
+                   default="show")
     p.add_argument("--name", default="default")
     p.add_argument("--base-url", default="")
     p.add_argument("--model", default="")
-    p.add_argument("--input-rate", type=float, default=0.0,
+    p.add_argument("--cheap-model", default=None)
+    p.add_argument("--strong-model", default=None)
+    p.add_argument("--input-rate", type=float, default=None,
                    help="USD per 1M input tokens")
-    p.add_argument("--output-rate", type=float, default=0.0,
+    p.add_argument("--output-rate", type=float, default=None,
                    help="USD per 1M output tokens")
+    p.add_argument("--cheap-input-rate", type=float, default=None)
+    p.add_argument("--cheap-output-rate", type=float, default=None)
+    p.add_argument("--mode", choices=MODES, default=None)
+    p.add_argument("--sandbox", choices=["auto", "always", "never"], default=None)
+    p.add_argument("--sandbox-network", choices=["on", "off"], default=None)
+    p.add_argument("--max-steps", type=int, default=None)
+    p.add_argument("--max-tokens", type=int, default=None)
+    p.add_argument("--max-cost-usd", type=float, default=None)
+    p.add_argument("--daily-max-tokens", type=int, default=None)
+    p.add_argument("--daily-max-cost-usd", type=float, default=None)
+    p.add_argument("--global-max-tokens", type=int, default=None)
+    p.add_argument("--global-max-cost-usd", type=float, default=None)
     p.add_argument("--no-key-prompt", action="store_true",
                    help="take the key only from $AEGIS_API_KEY")
     p.add_argument("--yes", action="store_true", help="confirm wipe")
+    p.add_argument("--all", action="store_true",
+                   help="also wipe sessions, audit log, and spend ledger")
+    p.add_argument("--sessions", action="store_true")
+    p.add_argument("--audit", action="store_true")
+    p.add_argument("--ledger", action="store_true")
     p.add_argument("--config", default=argparse.SUPPRESS)
     p.set_defaults(func=cmd_config)
     return parser

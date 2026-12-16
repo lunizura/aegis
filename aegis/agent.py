@@ -24,11 +24,13 @@ Approval modes:
 """
 from __future__ import annotations
 
+import difflib
 import inspect
 import json
 import os
 import re
 import tempfile
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -37,9 +39,10 @@ from typing import Callable, Optional
 from .config import MODES, default_data_dir
 from .context import (ContextBudget, TokenEstimator, compact_messages,
                       expand_file_mentions, get_repo_map)
+from .providers import TaskCancelled
 from .safety import (SafetyError, SpendLimitExceeded, SpendTracker,
-                     check_secret_path, confine_path, redact_obj,
-                     redact_secrets, resolve_workspace,
+                     check_secret_path, confine_path, is_secret_path,
+                     redact_obj, redact_secrets, resolve_workspace,
                      wrap_tool_output)
 from .tools import SHELL_TOOLS, TOOL_SCHEMAS, WRITE_TOOLS, ToolExecutor
 
@@ -70,7 +73,8 @@ class AgentRunner:
                  mcp_servers: Optional[list] = None,
                  mcp_manager=None,
                  ledger=None, sandbox_mode: str = "auto",
-                 sandbox_network: bool = False):
+                 sandbox_network: bool = False,
+                 web_fetch_allowlist: Optional[list] = None):
         if mode not in MODES:
             raise SafetyError(f"unknown mode {mode!r}; expected one of {MODES}")
         self.provider = provider
@@ -131,8 +135,12 @@ class AgentRunner:
         self._checkpoint_seq = 0
         self._tool_exec_seq = 0
         self._current_tool = None
-        self._routing_ok = None  # memoised inspect.signature check
+        self._chat_params = None  # memoised inspect.signature check
         self._persist_dir_ready = False
+        self._cancel_event = threading.Event()
+        self._seen_raw_models: dict[str, str] = {}
+        self._last_tool_sig: Optional[tuple[str, str]] = None
+        self._repeat_tool_count = 0
         # Redacted-messages prefix cache for _persist: (count, first id,
         # last id, redacted list).  Messages are append-only between
         # compactions; identity checks force a full redo otherwise.
@@ -142,9 +150,15 @@ class AgentRunner:
             self.workspace, whitelist=whitelist, audit=audit,
             configured_secrets=self.configured_secrets,
             on_before_write=self._snapshot_before_write,
-            sandbox_mode=sandbox_mode, sandbox_network=sandbox_network)
+            sandbox_mode=sandbox_mode, sandbox_network=sandbox_network,
+            web_fetch_allowlist=web_fetch_allowlist,
+            cancel_event=self._cancel_event)
         # web_fetch is unlocked per-call only after approval (see _execute).
         self.tools.allow_web_fetch = mode == "full-auto"
+
+    def cancel(self) -> None:
+        """Signal the running task to stop at the next safe checkpoint."""
+        self._cancel_event.set()
 
     # -- events ------------------------------------------------------------
     def emit(self, type_: str, **fields) -> dict:
@@ -160,19 +174,36 @@ class AgentRunner:
         return event
 
     # -- routing / provider calls -------------------------------------------
-    def _provider_accepts_routing(self) -> bool:
-        if self._routing_ok is not None:
-            return self._routing_ok
-        self._routing_ok = self._check_routing()
-        return self._routing_ok
-
-    def _check_routing(self) -> bool:
+    def _provider_chat_caps(self) -> tuple[bool, bool, bool, bool]:
+        if self._chat_params is not None:
+            return self._chat_params
         try:
             params = inspect.signature(self.provider.chat).parameters
+            has_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD
+                         for p in params.values())
+            caps = (
+                has_kw or "purpose" in params,
+                has_kw or "model_override" in params,
+                "max_tokens" in params,
+                "cancel_event" in params,
+            )
         except (TypeError, ValueError):
-            return False
-        return "purpose" in params or any(
-            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            caps = (False, False, False, False)
+        self._chat_params = caps
+        return caps
+
+    def _remaining_max_tokens(self) -> Optional[int]:
+        limits = []
+        if self.spend.max_tokens:
+            limits.append(max(0, self.spend.max_tokens - self.spend.total_tokens))
+        ledger = getattr(self, "ledger", None)
+        if ledger is not None and hasattr(ledger, "remaining_tokens"):
+            rem = ledger.remaining_tokens()
+            if rem is not None:
+                limits.append(rem)
+        if not limits:
+            return None
+        return max(256, min(min(limits), 16_384))
 
     def _resolve_model(self, purpose: str) -> tuple:
         resolver = getattr(self.provider, "resolve_model", None)
@@ -197,9 +228,18 @@ class AgentRunner:
                            purpose=purpose, model=model, reason=reason,
                            override=bool(self.model_override))
         kwargs = dict(tools=tools, stream=stream, on_token=on_token)
-        if self._provider_accepts_routing():
-            kwargs.update(purpose=purpose,
-                          model_override=self.model_override)
+        has_purpose, has_override, has_max_tok, has_cancel = \
+            self._provider_chat_caps()
+        if has_purpose:
+            kwargs["purpose"] = purpose
+        if has_override:
+            kwargs["model_override"] = self.model_override
+        if has_max_tok:
+            max_tok = self._remaining_max_tokens()
+            if max_tok is not None:
+                kwargs["max_tokens"] = max_tok
+        if has_cancel:
+            kwargs["cancel_event"] = self._cancel_event
         estimated = self.estimator.estimate_messages(messages)
         result = self.provider.chat(messages, **kwargs)
         usage = getattr(result, "usage", None) or {}
@@ -262,7 +302,8 @@ class AgentRunner:
             [{"role": "system", "content": "You summarise agent sessions."},
              {"role": "user", "content": prompt}],
             tools=None, stream=False, purpose="compaction")
-        self._record_usage(result)
+        usage = self._record_usage(result)
+        self.emit("usage", usage=result.usage, spend=usage)
         return result.content or ""
 
     def _maybe_compact(self) -> None:
@@ -302,6 +343,10 @@ class AgentRunner:
                 self.audit.log("file_mentions", task_id=self.session_id,
                                expanded=result.expanded,
                                refused=result.refused)
+        if getattr(result, "injection_flags", None):
+            self.emit("error", level="warning",
+                      message="instruction-like content in @file mention "
+                              "flagged as untrusted data")
         return result.text
 
     # -- MCP ------------------------------------------------------------------
@@ -332,6 +377,8 @@ class AgentRunner:
     def close(self) -> None:
         if self._mcp_manager is not None:
             self._mcp_manager.close()
+            self._mcp_manager = None
+        self._mcp_started = False
 
     def run_subtask(self, prompt: str, max_steps: Optional[int] = None) -> dict:
         """Run a delegated subtask on the cheap model (routing purpose
@@ -447,7 +494,10 @@ class AgentRunner:
         restored_seen = set()
         for rel, path, content in plan:
             if content is None:
-                if path.is_symlink() or path.is_file():
+                raw_path = self.workspace / rel
+                if raw_path.is_symlink():
+                    raw_path.unlink()
+                elif path.is_file():
                     path.unlink()
             else:
                 path.parent.mkdir(parents=True, exist_ok=True)
@@ -460,6 +510,11 @@ class AgentRunner:
                 restored_seen.add(rel)
                 restored.append(rel)
         self.checkpoints = self.checkpoints[:idx]
+        self.messages.append({
+            "role": "user",
+            "content": (f"[SYSTEM NOTE: Workspace files were reverted to "
+                        f"checkpoint {target['id']} ({', '.join(restored)}). "
+                        f"Re-read files before editing.]")})
         if self.audit:
             self.audit.log("undo", task_id=self.session_id,
                            checkpoint=target["id"], files=restored)
@@ -579,7 +634,7 @@ class AgentRunner:
                 return
             buffer.append(text)
             joined = "".join(buffer)
-            if len(joined) < 512:
+            if len(joined) < 64:
                 return
             cut = max(joined.rfind(ch) for ch in " \n\t")
             if cut <= 0:
@@ -602,6 +657,7 @@ class AgentRunner:
     def run(self, prompt: str) -> dict:
         if not isinstance(prompt, str):
             prompt = str(prompt or "")
+        self._cancel_event.clear()
         self.status = "working"
         try:
             self._ensure_mcp()
@@ -623,8 +679,11 @@ class AgentRunner:
                            model_override=self.model_override)
         final = ""
         steps = 0
+        is_first_turn = len(self.messages) <= 2
         try:
             for step in range(1, self.max_steps + 1):
+                if self._cancel_event.is_set():
+                    raise TaskCancelled("task cancelled")
                 steps = step
                 if self.pending_messages:
                     for extra in self.pending_messages():
@@ -640,7 +699,7 @@ class AgentRunner:
                 # a plan first); later turns execute.  Subtasks pin
                 # purpose_override="subtask" for every turn.
                 purpose = self.purpose_override or (
-                    "planning" if step == 1 else "execution")
+                    "planning" if (step == 1 and is_first_turn) else "execution")
                 sink, flush_tokens = self._make_token_sink()
                 try:
                     result = self._chat(
@@ -648,11 +707,30 @@ class AgentRunner:
                         stream=True, on_token=sink, purpose=purpose)
                 finally:
                     flush_tokens()
+                if self._cancel_event.is_set():
+                    raise TaskCancelled("task cancelled")
                 usage = self._record_usage(result)
                 self.emit("usage", usage=result.usage, spend=usage)
                 if usage.get("warning"):
                     self.emit("error", level="warning",
                               message=usage["warning"])
+                model_key = (result.model_used
+                             or getattr(self.provider, "model", None)
+                             or "default")
+                if result.raw_model:
+                    first_raw = self._seen_raw_models.setdefault(
+                        model_key, result.raw_model)
+                    if result.raw_model != first_raw:
+                        self.emit("error", level="warning",
+                                  message=f"model drift detected: {model_key} "
+                                          f"answered as {result.raw_model!r} "
+                                          f"(previously {first_raw!r})")
+                        if self.audit:
+                            self.audit.log("model_drift",
+                                           task_id=self.session_id,
+                                           model=model_key,
+                                           previous=first_raw,
+                                           current=result.raw_model)
                 for warning in result.warnings:
                     self.emit("error", level="warning",
                               message=f"provider response sanity: {warning}")
@@ -682,6 +760,8 @@ class AgentRunner:
                 # A hostile/buggy provider can return thousands of
                 # tool calls in one step; cap execution per step.
                 for tc in result.tool_calls[:20]:
+                    if self._cancel_event.is_set():
+                        raise TaskCancelled("task cancelled")
                     self._execute_tool(tc)
                 for tc in result.tool_calls[20:]:
                     self.emit("tool_result", tool=tc.name, ok=False,
@@ -701,13 +781,26 @@ class AgentRunner:
             self.emit("done", final=final, steps=steps,
                       spend=self.spend.snapshot(), todos=self.tools.todos,
                       context=self.context_snapshot())
-        except Exception as exc:  # provider, safety, spend — all terminal
-            self.status = "error"
+        except TaskCancelled as exc:
+            self.status = "cancelled"
             final = final or str(exc)
-            self.emit("error", level="error", message=str(exc))
+            self.emit("error", level="warning", message=str(exc),
+                      cancelled=True)
             if self.audit:
-                self.audit.log("task_error", task_id=self.session_id,
-                               error=str(exc))
+                self.audit.log("task_cancelled", task_id=self.session_id)
+        except Exception as exc:  # provider, safety, spend — all terminal
+            if self._cancel_event.is_set():
+                self.status = "cancelled"
+                final = final or "task cancelled"
+                self.emit("error", level="warning", message=final,
+                          cancelled=True)
+            else:
+                self.status = "error"
+                final = final or str(exc)
+                self.emit("error", level="error", message=str(exc))
+                if self.audit:
+                    self.audit.log("task_error", task_id=self.session_id,
+                                   error=str(exc))
         self._persist()
         if self.audit:
             self.audit.log("task_end", task_id=self.session_id,
@@ -723,9 +816,60 @@ class AgentRunner:
                 "context": self.context_snapshot(),
                 "mcp_servers": self.mcp_status}
 
+    def _diff_preview(self, tool_name: str, arguments: dict) -> Optional[str]:
+        if tool_name not in WRITE_TOOLS or not isinstance(arguments, dict):
+            return None
+        path_arg = arguments.get("path")
+        if not isinstance(path_arg, str) or not path_arg:
+            return None
+        try:
+            target = confine_path(self.workspace, path_arg)
+            if is_secret_path(target):
+                return None
+            old_text = ""
+            if target.is_file() and target.stat().st_size <= 512_000:
+                old_text = target.read_bytes().decode("utf-8", "replace")
+            if tool_name == "write_file":
+                new_text = arguments.get("content")
+                if not isinstance(new_text, str):
+                    return None
+            elif tool_name == "edit_file":
+                old_pat = arguments.get("old_text")
+                new_pat = arguments.get("new_text")
+                if not isinstance(old_pat, str) or not isinstance(new_pat, str) \
+                        or not old_pat or old_pat not in old_text:
+                    return None
+                new_text = (old_text.replace(old_pat, new_pat)
+                            if arguments.get("replace_all")
+                            else old_text.replace(old_pat, new_pat, 1))
+            elif tool_name == "delete_file":
+                new_text = ""
+            else:
+                return None
+            rel = target.relative_to(self.workspace).as_posix()
+            diff_lines = list(difflib.unified_diff(
+                old_text.splitlines(), new_text.splitlines(),
+                fromfile=f"a/{rel}", tofile=f"b/{rel}", lineterm=""))
+            if not diff_lines:
+                return None
+            diff_text = redact_secrets("\n".join(diff_lines),
+                                       self.configured_secrets)
+            return diff_text[:8000]
+        except Exception:
+            return None
+
     def _execute_tool(self, tc) -> None:
         self._tool_exec_seq += 1
         self._current_tool = (self._tool_exec_seq, tc.name)
+        sig = (tc.name, json.dumps(tc.arguments, sort_keys=True, default=str))
+        if sig == self._last_tool_sig:
+            self._repeat_tool_count += 1
+        else:
+            self._last_tool_sig = sig
+            self._repeat_tool_count = 1
+        if self._repeat_tool_count >= 6:
+            raise SafetyError(
+                f"agent stuck repeating identical tool call: {tc.name}")
         self.emit("tool_call", tool=tc.name, arguments=tc.arguments,
                   tool_call_id=tc.id)
         if self._refused_in_plan(tc.name):
@@ -738,6 +882,9 @@ class AgentRunner:
                 request = {"request_id": uuid.uuid4().hex[:8],
                            "tool": tc.name, "arguments": tc.arguments,
                            "tool_call_id": tc.id}
+                diff_preview = self._diff_preview(tc.name, tc.arguments)
+                if diff_preview:
+                    request["diff"] = diff_preview
                 self.status = "waiting_approval"
                 self.emit("approval_needed", **request)
                 try:
@@ -749,6 +896,8 @@ class AgentRunner:
                 if self.audit:
                     self.audit.log("approval", task_id=self.session_id,
                                    tool=tc.name, approved=approved)
+                if self._cancel_event.is_set():
+                    raise TaskCancelled("task cancelled")
             if not approved:
                 result = {"ok": False, "name": tc.name,
                           "output": "user denied approval for this tool call",
@@ -770,6 +919,22 @@ class AgentRunner:
                 finally:
                     if tc.name == "web_fetch" and self.mode != "full-auto":
                         self.tools.allow_web_fetch = False
+                if self._cancel_event.is_set():
+                    raise TaskCancelled("task cancelled")
+                if tc.name == "todo_write" and result.get("ok"):
+                    self.emit("plan", steps=[
+                        {"title": t.get("text", ""),
+                         "status": ("current"
+                                    if t.get("status") == "in_progress"
+                                    else t.get("status", "pending"))}
+                        for t in self.tools.todos])
+        if self._repeat_tool_count >= 4:
+            result = dict(result)
+            result["output"] = (
+                str(result.get("output") or "")
+                + f"\n[WARNING: identical {tc.name} call repeated "
+                  f"{self._repeat_tool_count} times; try a different "
+                  "approach or finish]")
         wrapped, flags = wrap_tool_output(tc.name, result["output"])
         if flags:
             self.emit("error", level="warning",

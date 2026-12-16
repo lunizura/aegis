@@ -73,6 +73,9 @@ def default_config() -> dict:
         # [{name, command, args, env, timeout, enabled,
         #   require_approval, read_only}]
         "mcp_servers": [],
+        # Optional list of allowed hostnames for web_fetch ([] = any
+        # globally routable HTTPS host).
+        "web_fetch_allowlist": [],
     }
 
 
@@ -90,12 +93,13 @@ def _normalise(config: dict) -> dict:
         # Negative/NaN/inf rates would rewind or disable spend caps.
         return rate if math.isfinite(rate) and rate > 0 else 0.0
 
-    providers = []
+    providers_by_name: dict[str, dict] = {}
     for p in cfg["providers"][:32]:
         if not isinstance(p, dict):
             continue
-        providers.append({
-            "name": str(p.get("name") or "provider")[:100],
+        pname = str(p.get("name") or "provider")[:100]
+        providers_by_name[pname] = {
+            "name": pname,
             "base_url": str(p.get("base_url") or "")[:500],
             "api_key": str(p.get("api_key") or "").strip(),
             "model": str(p.get("model") or "")[:200],
@@ -108,8 +112,8 @@ def _normalise(config: dict) -> dict:
             "output_rate": _safe_rate(p.get("output_rate")),
             "cheap_input_rate": _safe_rate(p.get("cheap_input_rate")),
             "cheap_output_rate": _safe_rate(p.get("cheap_output_rate")),
-        })
-    cfg["providers"] = providers
+        }
+    cfg["providers"] = list(providers_by_name.values())
     if cfg["mode"] not in MODES:
         cfg["mode"] = DEFAULT_MODE
     try:
@@ -172,6 +176,12 @@ def _normalise(config: dict) -> dict:
     # malformed entry cannot break config load/masking.
     servers = cfg["mcp_servers"] if isinstance(cfg["mcp_servers"], list) else []
     cfg["mcp_servers"] = [s for s in servers if isinstance(s, dict)][:16]
+    allow = cfg.get("web_fetch_allowlist")
+    if not isinstance(allow, list):
+        allow = []
+    cfg["web_fetch_allowlist"] = [
+        str(h).strip().lower() for h in allow
+        if isinstance(h, str) and h.strip()][:100]
     return cfg
 
 
@@ -192,6 +202,10 @@ def save_config(config: dict, path: Optional[str | Path] = None) -> dict:
     for provider in cfg["providers"]:
         if provider["base_url"]:
             provider["base_url"] = validate_endpoint(provider["base_url"])
+        if is_masked_key(provider["api_key"]):
+            raise SafetyError(
+                "cannot save masked API key placeholder; re-enter the key "
+                "if you renamed the provider")
         if any(ord(ch) <= 0x20 or ord(ch) == 0x7F
                for ch in provider["api_key"]):
             raise SafetyError(
@@ -256,20 +270,31 @@ def merge_masked_keys(incoming: dict, existing: dict) -> dict:
         incoming["sandbox"] = existing_norm["sandbox"]
     if "sandbox_network" not in raw:
         incoming["sandbox_network"] = existing_norm["sandbox_network"]
+    for key in ("context", "mcp_servers", "max_steps", "web_fetch_allowlist"):
+        if key not in raw:
+            incoming[key] = copy.deepcopy(existing_norm[key])
     raw_caps = raw.get("spend_caps") if isinstance(
         raw.get("spend_caps"), dict) else {}
     for key in ("global_max_tokens", "global_max_cost_usd",
                 "daily_max_tokens", "daily_max_cost_usd"):
         if key not in raw_caps:
             incoming["spend_caps"][key] = existing_norm["spend_caps"][key]
-    by_name = {p["name"]: p for p in _normalise(existing)["providers"]}
+    raw_providers = {
+        str(p.get("name") or "provider")[:100]: p
+        for p in (raw.get("providers") or []) if isinstance(p, dict)}
+    by_name = {p["name"]: p for p in existing_norm["providers"]}
     for provider in incoming["providers"]:
-        if is_masked_key(provider["api_key"]) or not provider["api_key"]:
-            old = by_name.get(provider["name"])
-            if old:
+        old = by_name.get(provider["name"])
+        raw_p = raw_providers.get(provider["name"]) or {}
+        if old:
+            if is_masked_key(provider["api_key"]) or not provider["api_key"]:
                 provider["api_key"] = old["api_key"]
+            for field in ("cheap_model", "strong_model",
+                          "cheap_input_rate", "cheap_output_rate"):
+                if field not in raw_p:
+                    provider[field] = old[field]
     old_servers = {s.get("name"): s
-                   for s in _normalise(existing)["mcp_servers"]}
+                   for s in existing_norm["mcp_servers"]}
     for server in incoming["mcp_servers"]:
         env = server.get("env")
         old_env = (old_servers.get(server.get("name")) or {}).get("env") or {}
@@ -295,7 +320,15 @@ def get_provider(config: dict, name: Optional[str] = None) -> Optional[dict]:
 
 
 def configured_secrets(config: dict) -> list[str]:
-    return [p["api_key"] for p in _normalise(config)["providers"] if p["api_key"]]
+    cfg = _normalise(config)
+    secrets = [p["api_key"] for p in cfg["providers"] if p["api_key"]]
+    for srv in cfg["mcp_servers"]:
+        env = srv.get("env")
+        if isinstance(env, dict):
+            for val in env.values():
+                if isinstance(val, str) and len(val) >= 4:
+                    secrets.append(val)
+    return secrets
 
 
 def wipe_config(path: Optional[str | Path] = None) -> bool:

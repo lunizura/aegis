@@ -2,6 +2,7 @@
 import json
 import os
 import stat
+import sys
 
 import pytest
 
@@ -131,7 +132,12 @@ def test_tool_symlink_escape_blocked(tools, ws, tmp_path):
     outside = tmp_path / "outside"
     outside.mkdir()
     (outside / "loot.txt").write_text("loot-content-xyz")
-    (ws / "link").symlink_to(outside, target_is_directory=True)
+    try:
+        (ws / "link").symlink_to(outside, target_is_directory=True)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) == 1314:
+            pytest.skip("symlinks require Developer Mode on Windows")
+        raise
     result = tools.dispatch("read_file", {"path": "link/loot.txt"})
     assert not result["ok"]
     assert "loot-content-xyz" not in result["output"]
@@ -180,13 +186,15 @@ def test_shell_echo(tools):
 
 
 def test_shell_runs_in_workspace(tools, ws):
-    result = tools.dispatch("run_shell", {"command": "pwd"})
+    cmd = f'"{sys.executable}" -c "import os; print(os.getcwd())"'
+    result = tools.dispatch("run_shell", {"command": cmd})
     assert str(ws.resolve()) in result["output"]
 
 
 def test_shell_timeout(tools):
+    cmd = f'"{sys.executable}" -c "import time; time.sleep(5)"'
     result = tools.dispatch("run_shell",
-                            {"command": "sleep 5", "timeout": 1})
+                            {"command": cmd, "timeout": 1})
     assert result["ok"]
     assert "timed out" in result["output"]
 
@@ -199,7 +207,9 @@ def test_shell_destructive_blocked(tools):
 
 def test_shell_env_strips_secrets(tools, monkeypatch):
     monkeypatch.setenv("MY_API_KEY", "should-not-leak-123")
-    result = tools.dispatch("run_shell", {"command": "echo \"[$MY_API_KEY]\""})
+    cmd = (f'"{sys.executable}" -c '
+           '"import os; print(\'[\' + os.environ.get(\'MY_API_KEY\', \'\') + \']\')"')
+    result = tools.dispatch("run_shell", {"command": cmd})
     assert "should-not-leak-123" not in result["output"]
     assert "[]" in result["output"]
 
@@ -429,7 +439,8 @@ def test_session_persisted_with_0600(ws, session_dir):
     agent.run("demo task")
     path = session_dir / f"{agent.session_id}.json"
     assert path.exists()
-    assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
+    if os.name == "posix":
+        assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
     payload = json.loads(path.read_text())
     assert payload["status"] == "done"
     assert payload["workspace"] == str(ws.resolve())

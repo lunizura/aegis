@@ -104,10 +104,12 @@ def test_sandbox_exec_profile(ws):
     argv = build_argv("sandbox-exec", "/usr/bin/sandbox-exec", "echo hi",
                       ws, network=False, env=_env(ws))
     profile = argv[argv.index("-p") + 1]
+    ws_escaped = str(ws.resolve()).replace("\\", "\\\\").replace('"', '\\"')
+    env_escaped = str(ws.resolve() / ".env").replace("\\", "\\\\").replace('"', '\\"')
     assert "(deny default)" in profile
     assert "(deny network*)" in profile
-    assert f'(subpath "{ws.resolve()}")' in profile
-    assert f'(deny file-read* file-write* (subpath "{ws.resolve() / ".env"}"))' \
+    assert f'(subpath "{ws_escaped}")' in profile
+    assert f'(deny file-read* file-write* (subpath "{env_escaped}"))' \
         in profile
     argv_net = build_argv("sandbox-exec", "/usr/bin/sandbox-exec", "echo hi",
                           ws, network=True, env=_env(ws))
@@ -317,7 +319,8 @@ def test_ledger_records_and_survives_restart(tmp_path):
     assert result["entry"]["total_tokens"] == 150
     assert result["entry"]["cost_usd"] == pytest.approx(0.0002)
     assert result["entry"]["model"] == "m1"
-    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    if os.name == "posix":
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
     again = SpendLedger(path)               # simulated restart
     status = again.status()
     assert status["global"]["total_tokens"] == 150

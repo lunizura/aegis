@@ -14,6 +14,7 @@ import json
 import math
 import re
 import ssl
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -27,6 +28,10 @@ class ProviderError(Exception):
     def __init__(self, message: str, status: Optional[int] = None):
         super().__init__(message)
         self.status = status
+
+
+class TaskCancelled(SafetyError):
+    """Raised when the user cancels an in-flight provider call."""
 
 
 @dataclass
@@ -196,13 +201,19 @@ def parse_fallback_tool_calls(content: str) -> tuple[str, list]:
             _take(json.loads(match.group(1)), match.group(0))
         except json.JSONDecodeError:
             continue
-    for match in list(re.finditer(r"```(?:json)?\s*(\{.*?\})\s*```", content, re.S)):
+    decoder = json.JSONDecoder()
+    for match in list(re.finditer(r"```(?:json)?\s*", content)):
+        start = match.end()
+        if start >= len(content) or content[start] != "{":
+            continue
         try:
-            obj = json.loads(match.group(1))
+            obj, end = decoder.raw_decode(content, start)
         except json.JSONDecodeError:
             continue
-        if isinstance(obj, dict) and ("tool" in obj or "tool_calls" in obj):
-            _take(obj, match.group(0))
+        close = re.match(r"\s*```", content[end:])
+        if close and isinstance(obj, dict) and (
+                "tool" in obj or "tool_calls" in obj):
+            _take(obj, content[match.start():end + close.end()])
     if not calls:
         stripped = content.strip()
         if stripped.startswith("{") and stripped.endswith("}"):
@@ -278,6 +289,7 @@ class OpenAICompatibleProvider:
             self.max_retries = 3
         self.audit = audit
         self._opener = _opener()
+        self._supports_stream_options = True
 
     @staticmethod
     def _safe_rate(value) -> float:
@@ -385,7 +397,11 @@ class OpenAICompatibleProvider:
              stream: bool = False,
              on_token: Optional[Callable[[str], None]] = None,
              purpose: str = "execution",
-             model_override: Optional[str] = None) -> ChatResult:
+             model_override: Optional[str] = None,
+             max_tokens: Optional[int] = None,
+             cancel_event: Optional[threading.Event] = None) -> ChatResult:
+        if cancel_event and cancel_event.is_set():
+            raise TaskCancelled("task cancelled")
         model_used, reason = self.resolve_model(purpose, model_override)
         if not model_used:
             raise ProviderError("no model configured for provider "
@@ -396,13 +412,26 @@ class OpenAICompatibleProvider:
                            override=bool(model_override))
         payload = {"model": model_used, "messages": messages,
                    "stream": bool(stream)}
-        if stream:
+        if max_tokens is not None and isinstance(max_tokens, int) \
+                and max_tokens > 0:
+            payload["max_tokens"] = max_tokens
+        if stream and self._supports_stream_options:
             payload["stream_options"] = {"include_usage": True}
         if tools:
             payload["tools"] = tools
             payload["tool_choice"] = "auto"
         if stream:
-            result = self._chat_stream(payload, on_token)
+            try:
+                result = self._chat_stream(payload, on_token,
+                                           cancel_event=cancel_event)
+            except ProviderError as exc:
+                if exc.status == 400 and "stream_options" in payload:
+                    self._supports_stream_options = False
+                    payload.pop("stream_options", None)
+                    result = self._chat_stream(payload, on_token,
+                                               cancel_event=cancel_event)
+                else:
+                    raise
         else:
             result = self._chat_once(payload)
             if on_token and result.content:
@@ -479,7 +508,9 @@ class OpenAICompatibleProvider:
                           if data.get("model") is not None else None)
 
     def _chat_stream(self, payload: dict,
-                     on_token: Optional[Callable[[str], None]]) -> ChatResult:
+                     on_token: Optional[Callable[[str], None]],
+                     cancel_event: Optional[threading.Event] = None
+                     ) -> ChatResult:
         content_parts: list[str] = []
         content_len = 0
         # index -> {id, name, arguments(str fragments)}
@@ -491,6 +522,8 @@ class OpenAICompatibleProvider:
         deadline = time.monotonic() + max(self.timeout * 4, 300.0)
         with self._request("POST", "/chat/completions", payload, stream=True) as resp:
             while True:
+                if cancel_event and cancel_event.is_set():
+                    raise TaskCancelled("task cancelled")
                 if time.monotonic() > deadline:
                     raise ProviderError("provider stream exceeded time limit")
                 raw_line = resp.readline(1_000_001)
@@ -516,7 +549,18 @@ class OpenAICompatibleProvider:
                 if chunk.get("model") is not None:
                     raw_model = str(chunk["model"])[:200]
                 if isinstance(chunk.get("usage"), dict):
-                    usage = normalise_usage(chunk["usage"])
+                    part_usage = normalise_usage(chunk["usage"])
+                    usage = {
+                        "prompt_tokens": (part_usage["prompt_tokens"]
+                                          or usage.get("prompt_tokens", 0)),
+                        "completion_tokens": (part_usage["completion_tokens"]
+                                              or usage.get("completion_tokens", 0)),
+                        "total_tokens": (part_usage["total_tokens"]
+                                         or usage.get("total_tokens", 0)),
+                    }
+                    if not usage["total_tokens"]:
+                        usage["total_tokens"] = (usage["prompt_tokens"]
+                                                 + usage["completion_tokens"])
                 choices = chunk.get("choices")
                 for choice in (choices if isinstance(choices, list)
                                else [])[:4]:
@@ -549,7 +593,7 @@ class OpenAICompatibleProvider:
                             continue
                         slot = pending.setdefault(
                             idx, {"id": "", "name": "", "arguments": ""})
-                        if raw_tc.get("id") is not None:
+                        if raw_tc.get("id"):
                             slot["id"] = str(raw_tc["id"])[:128]
                         fn = raw_tc.get("function")
                         if not isinstance(fn, dict):

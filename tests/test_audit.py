@@ -153,7 +153,8 @@ def test_audit_hash_chain_detects_tampering(tmp_path):
     AuditLog(path).log("two")  # second instance continues the chain
     assert FAKE_KEY not in path.read_text()
     assert log.verify_chain()["ok"] is True
-    assert oct(os.stat(path).st_mode)[-3:] == "600"
+    if os.name == "posix":
+        assert oct(os.stat(path).st_mode)[-3:] == "600"
     lines = path.read_text().splitlines()
     record = json.loads(lines[0])
     record["event"] = "forged"
@@ -176,9 +177,14 @@ def test_audit_tail_limit_clamped(tmp_path):
 def test_search_code_symlink_leak_closed(ws, tmp_path):
     outside = tmp_path / "outside.txt"
     outside.write_text("needle outside\n")
-    (ws / "link.txt").symlink_to(outside)
-    (ws / ".env").write_text("K=needle-secret\n")
-    (ws / "notes.txt").symlink_to(ws / ".env")
+    try:
+        (ws / "link.txt").symlink_to(outside)
+        (ws / ".env").write_text("K=needle-secret\n")
+        (ws / "notes.txt").symlink_to(ws / ".env")
+    except OSError as exc:
+        if getattr(exc, "winerror", None) == 1314:
+            pytest.skip("symlinks require Developer Mode / SeCreateSymbolicLinkPrivilege on Windows")
+        raise
     (ws / "real.txt").write_text("needle real\n")
     out = ToolExecutor(ws).dispatch("search_code", {"query": "needle"})
     assert "real.txt" in out["output"]
@@ -187,9 +193,10 @@ def test_search_code_symlink_leak_closed(ws, tmp_path):
 
 
 def test_read_file_fifo_and_hardlink_refused(ws, tmp_path):
-    os.mkfifo(ws / "pipe")
     tools = ToolExecutor(ws)
-    assert not tools.dispatch("read_file", {"path": "pipe"})["ok"]
+    if hasattr(os, "mkfifo"):
+        os.mkfifo(ws / "pipe")
+        assert not tools.dispatch("read_file", {"path": "pipe"})["ok"]
     target = tmp_path / "outside.txt"
     target.write_text("hardlinked secret")
     os.link(target, ws / "alias.txt")
@@ -406,14 +413,20 @@ def test_config_save_symlink_tmp_not_followed(tmp_path):
     target.write_text("victim")
     cfg_path = tmp_path / "aegis" / "config.json"
     cfg_path.parent.mkdir()
-    (cfg_path.parent / ".json.tmp").symlink_to(target)
+    try:
+        (cfg_path.parent / ".json.tmp").symlink_to(target)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) == 1314:
+            pytest.skip("symlinks require Developer Mode on Windows")
+        raise
     config = default_config()
     config["providers"] = [{"name": "r", "base_url": "https://r.example/v1",
                             "api_key": FAKE_KEY, "model": "m"}]
     save_config(config, cfg_path)
     assert target.read_text() == "victim"
     assert FAKE_KEY in cfg_path.read_text()
-    assert oct(os.stat(cfg_path).st_mode)[-3:] == "600"
+    if os.name == "posix":
+        assert oct(os.stat(cfg_path).st_mode)[-3:] == "600"
 
 
 def test_get_provider_named_missing_no_fallback():

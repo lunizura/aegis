@@ -80,8 +80,11 @@ def confine_path(workspace: str | Path, candidate: str | Path) -> Path:
 
 SECRET_BASENAME_PATTERNS = (
     ".env", ".env.*", ".envrc", ".netrc", ".npmrc", ".pypirc", ".pgpass",
-    ".git-credentials", "*.pem", "*.key", "*.p12", "*.pfx", "*.ppk",
+    ".git-credentials", ".vault-token", ".bash_history", ".zsh_history",
+    ".python_history", ".boto", ".s3cfg",
+    "*.pem", "*.key", "*.p12", "*.pfx", "*.ppk",
     "*.kdbx", "*.keytab", "*.ovpn", "*.tfstate", "*.tfstate.*",
+    "*.jks", "*.tfvars",
     "id_rsa*", "id_ed25519*", "id_ecdsa*", "id_dsa*",
     "credentials*", ".credentials*", "*.keystore", "kubeconfig*",
     "secrets.json", "secrets.yaml", "secrets.yml", "secrets.toml",
@@ -95,14 +98,16 @@ SECRET_DIR_NAMES = {".ssh", ".aws", ".gnupg", ".azure", ".kube"}
 
 _SECRET_SUFFIXES = (".pem", ".key", ".p12", ".pfx", ".keystore", ".ppk",
                     ".kdbx", ".keytab", ".ovpn", ".tfstate", ".htpasswd",
-                    ".seed")
+                    ".seed", ".jks", ".tfvars")
 _SECRET_EXTS = {suffix[1:] for suffix in _SECRET_SUFFIXES}
 _SECRET_PREFIXES = ("id_rsa", "id_ed25519", "id_ecdsa", "id_dsa",
                     "credentials", ".credentials", "kubeconfig",
                     "mnemonic", ".env.")
 _SECRET_EXACT = {".env", ".envrc", ".netrc", ".npmrc", ".pypirc", ".pgpass",
-                 ".git-credentials", ".htpasswd", "secrets.json",
-                 "secrets.yaml", "secrets.yml", "secrets.toml",
+                 ".git-credentials", ".htpasswd", ".vault-token",
+                 ".bash_history", ".zsh_history", ".python_history",
+                 ".boto", ".s3cfg",
+                 "secrets.json", "secrets.yaml", "secrets.yml", "secrets.toml",
                  "secret.json", "secret.yaml", "secret.yml", "auth.json"}
 
 
@@ -112,13 +117,36 @@ def is_secret_path(path: str | Path) -> bool:
     # exact); this runs per file in tree/search walks.  Keep the two in
     # sync if the pattern list ever grows a mid-string ``*``.
     # String ops instead of Path(): this runs per file in walks and
-    # Path construction dominated.  (POSIX separators; on Windows the
-    # callers pass Path objects whose str() uses backslashes, handled
-    # by the replace below.)
+    # Path construction dominated.
     text = path if isinstance(path, str) else str(path)
-    if os.sep != "/":
+    if "\\" in text:
+        text = text.replace("\\", "/")
+    if os.sep != "/" and os.sep in text:
         text = text.replace(os.sep, "/")
     text = text.rstrip("/")
+    # Check sensitive dot-directories *before* template-name exemptions
+    # so e.g. .ssh/.env.example is still blocked.
+    if "/." in text or text.startswith("."):
+        parts = text.split("/")
+        for i, raw_part in enumerate(parts[:-1]):
+            if not raw_part.startswith("."):
+                continue
+            part = raw_part.lower()
+            if ":" in part or part.endswith((".", " ")):
+                part = part.split(":", 1)[0].rstrip(". ")
+            if part in SECRET_DIR_NAMES:
+                return True
+            if part in (".git", ".docker", ".kube", ".config"):
+                nxt = parts[i + 1].lower()
+                if ":" in nxt or nxt.endswith((".", " ")):
+                    nxt = nxt.split(":", 1)[0].rstrip(". ")
+                if (part, nxt) in ((".git", "config"),
+                                   (".docker", "config.json"),
+                                   (".kube", "config"),
+                                   (".config", "aegis"),
+                                   (".config", "gh"),
+                                   (".config", "gcloud")):
+                    return True
     # Windows strips trailing dots/spaces and "file.pem::$DATA" is an
     # alternate data stream of file.pem; normalise both before matching
     # (only when those characters are actually present — hot path).
@@ -141,28 +169,6 @@ def is_secret_path(path: str | Path) -> bool:
                                and name.startswith(
                                    ("wallet", "service-account"))):
         return True
-    # Only dot-directories can match below, so ordinary paths (the hot
-    # tree/search walk) skip lowering every path component.
-    if "/." not in text and not text.startswith("."):
-        return False
-    parts = text.split("/")
-    for i, raw_part in enumerate(parts[:-1]):
-        if not raw_part.startswith("."):
-            continue
-        part = raw_part.lower()
-        if ":" in part or part.endswith((".", " ")):
-            part = part.split(":", 1)[0].rstrip(". ")
-        if part in SECRET_DIR_NAMES:
-            return True
-        if part in (".git", ".docker", ".kube", ".config"):
-            nxt = parts[i + 1].lower()
-            if ":" in nxt or nxt.endswith((".", " ")):
-                nxt = nxt.split(":", 1)[0].rstrip(". ")
-            if (part, nxt) in ((".git", "config"),
-                               (".docker", "config.json"),
-                               (".kube", "config"),
-                               (".config", "aegis")):
-                return True
     return False
 
 
@@ -201,7 +207,7 @@ _REDACTION_PATTERNS = [
     # surrounding structure stays readable; only the value is hidden.
     # Purely numeric values are left alone (token counts, ports, ...).
     (re.compile(
-        r"(?P<keep>[\"']?[A-Za-z0-9_\-]*?"
+        r"(?P<keep>(?<![A-Za-z0-9_\-])[\"']?(?:[A-Za-z0-9_\-]{0,32}?)?"
         r"(?:api[_-]?key|apikey|access[_-]?token|auth[_-]?token|"
         r"refresh[_-]?token|client[_-]?secret|secret|password|passwd|"
         r"private[_-]?key|credentials?|token)"
@@ -239,7 +245,8 @@ _REDACTION_MARKERS = ("sk-", "bearer", "basic", "api", "access", "secret",
                       "eyj", "akia", "asia", "ghp_", "gho_", "ghu_", "ghs_",
                       "ghr_", "github_pat", "glpat", "whsec", "rk_live",
                       "rk_test", "sk_live", "sk_test", "xox", "aiza",
-                      "ya29", "hf_", "private key")
+                      "ya29", "hf_", "private key", "private_key",
+                      "private-key", "privatekey")
 
 
 def redact_secrets(text, extra_secrets: Optional[Iterable[str]] = None) -> str:
@@ -251,7 +258,7 @@ def redact_secrets(text, extra_secrets: Optional[Iterable[str]] = None) -> str:
     for secret in extra_secrets or ():
         if secret and len(secret) >= 4 and secret in text:
             text = text.replace(secret, "***")
-        elif secret and len(secret) >= 8:
+        if secret and len(secret) >= 8:
             # Encoded echoes of a configured key (URL-quoted / base64)
             # are just as sensitive as the raw value.
             for encoded in (urllib.parse.quote(secret, safe=""),
@@ -268,6 +275,14 @@ def redact_secrets(text, extra_secrets: Optional[Iterable[str]] = None) -> str:
     return text
 
 
+_SENSITIVE_DICT_KEY_RE = re.compile(
+    r"(?:^|[_\-])(?:api[_-]?key|apikey|access[_-]?token|auth[_-]?token|"
+    r"refresh[_-]?token|client[_-]?secret|secret|password|passwd|"
+    r"private[_-]?key|credentials?|authorization|cookie|token)$",
+    re.I,
+)
+
+
 def redact_obj(obj, extra_secrets: Optional[Iterable[str]] = None):
     """Deep-copy *obj* with every string (keys included) redacted.
 
@@ -280,9 +295,22 @@ def redact_obj(obj, extra_secrets: Optional[Iterable[str]] = None):
     if isinstance(obj, str):
         return redact_secrets(obj, extra_secrets)
     if isinstance(obj, dict):
-        return {redact_secrets(k if isinstance(k, str) else str(k),
-                                extra_secrets):
-                redact_obj(v, extra_secrets) for k, v in obj.items()}
+        out = {}
+        for k, v in obj.items():
+            k_str = k if isinstance(k, str) else str(k)
+            rk = redact_secrets(k_str, extra_secrets)
+            if (isinstance(k, str) and _SENSITIVE_DICT_KEY_RE.search(k)
+                    and isinstance(v, str)):
+                stripped = v.strip()
+                if (not stripped or is_masked_key(v) or stripped.isdigit()
+                        or stripped.lower() in ("true", "false", "null")):
+                    rv = redact_secrets(v, extra_secrets)
+                else:
+                    rv = "***"
+            else:
+                rv = redact_obj(v, extra_secrets)
+            out[rk] = rv
+        return out
     if isinstance(obj, (list, tuple)):
         return [redact_obj(v, extra_secrets) for v in obj]
     if obj is None or isinstance(obj, (bool, int, float)):
@@ -321,7 +349,7 @@ _DESTRUCTIVE = [
     (r"\bchown\s+(?:-R|--recursive)\b[^|;]*\s/(?:\s|$)",
      "recursive chown of root"),
     (r"\bformat\s+[a-z]:", "disk format"),
-    (r"\b(del|rd|rmdir)\s+/[sq]\b", "recursive Windows delete"),
+    (r"\b(del|rd|rmdir)\b[^|;&\n]*\s+/[sq]\b", "recursive Windows delete"),
     (r"Remove-Item\b[^|;]*-Recurse", "recursive PowerShell delete"),
     # Any force-push: an agent never needs to rewrite remote history.
     (r"\bgit\s+push\b[^|;]*(--force\b|--force-with-lease\b|\s-f\b|\s\+\S+)",
@@ -345,11 +373,11 @@ _DESTRUCTIVE = [
     # file-tool denylist, so secret-path references are blocked outright
     # (.env.example-style templates excepted).
     (r"(?<![\w.-])\.env(?![\w.-]*\.(?:example|sample|template)\b)"
-     r"(?:\b|/|\s|$)", "shell access to .env"),
+     r"(?:[._/\s]|$|\b)", "shell access to .env"),
     (r"\b(id_rsa|id_ed25519|id_ecdsa|id_dsa)\b|\.ssh/|\.aws/|\.gnupg/"
-     r"|\.config/aegis|\.netrc\b|\.git-credentials\b",
+     r"|\.config/aegis|\.config/gh|\.config/gcloud|\.netrc\b|\.git-credentials\b",
      "shell access to credential store"),
-    (r"[\s'\"=][^\s'\"]*\.(pem|key|p12|pfx|keystore)(?:\s|$|['\"])",
+    (r"[\s'\"=][^\s'\";|&)]*\.(pem|key|p12|pfx|keystore)(?:\s|$|['\";|&)])",
      "shell access to key file"),
     (r"\b(curl|wget)\b[^|;]*(--upload-file\b|\s-T\s|\s-F\s+[^\s]*=@)",
      "upload local file with curl/wget"),
@@ -467,6 +495,27 @@ def validate_endpoint(url: str) -> str:
         raise SafetyError(
             "plain http endpoints are blocked except localhost; use https")
     return url.rstrip("/")
+
+
+def validate_fetch_url(url: str) -> str:
+    """Validate a web_fetch URL.  HTTPS only; allows query/fragment."""
+    if not url or not isinstance(url, str):
+        raise SafetyError("web_fetch URL is required")
+    url = url.strip()
+    if any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in url):
+        raise SafetyError("web_fetch URL contains whitespace/control characters")
+    parsed = urlparse(url)
+    if parsed.scheme != "https":
+        raise SafetyError("web_fetch requires an https URL")
+    if not parsed.hostname:
+        raise SafetyError("web_fetch URL has no host")
+    if parsed.username or parsed.password:
+        raise SafetyError("web_fetch URL must not embed credentials")
+    try:
+        _port = parsed.port
+    except ValueError as exc:
+        raise SafetyError(f"web_fetch URL has an invalid port: {exc}") from exc
+    return url
 
 
 # --------------------------------------------------------------------------
@@ -644,6 +693,20 @@ def wrap_tool_output(tool_name: str, content: str) -> tuple[str, list[str]]:
 # Append-only audit log
 # --------------------------------------------------------------------------
 
+_AUDIT_LOCKS: dict[str, threading.Lock] = {}
+_AUDIT_LOCKS_GUARD = threading.Lock()
+
+
+def _audit_lock_for(path: Path) -> threading.Lock:
+    key = str(path.resolve())
+    with _AUDIT_LOCKS_GUARD:
+        lock = _AUDIT_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _AUDIT_LOCKS[key] = lock
+        return lock
+
+
 class AuditLog:
     """JSONL audit log: secrets redacted, hash-chained, 0600.
 
@@ -659,7 +722,7 @@ class AuditLog:
                  extra_secrets: Optional[Iterable[str]] = None):
         self.path = Path(path).expanduser()
         self.extra_secrets = list(extra_secrets or ())
-        self._lock = threading.Lock()
+        self._lock = _audit_lock_for(self.path)
         self._prepared = False  # parent dir created + perms set
 
     @staticmethod
@@ -693,22 +756,25 @@ class AuditLog:
 
     def log(self, event: str, **fields) -> dict:
         record = {"ts": time.time(), "event": event, **fields}
-        # Redact before hashing so the chain covers exactly what is stored.
-        record = json.loads(redact_secrets(
-            json.dumps(record, default=str), self.extra_secrets))
+        # Redact object values before hashing/serialising so quotes or
+        # backslashes in secret-named fields never break JSON escaping.
+        record = redact_obj(record, self.extra_secrets)
         with self._lock:
             if not self._prepared:
                 parent_existed = self.path.parent.exists()
                 self.path.parent.mkdir(parents=True, exist_ok=True)
-                if not parent_existed:
+                if not parent_existed or self.path.parent.name == "aegis":
                     try:
                         os.chmod(self.path.parent, 0o700)
                     except OSError:
                         pass
             # O_CREAT with 0600: never a window where the log is
             # world-readable; O_APPEND keeps concurrent writers atomic.
-            fd = os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_APPEND,
-                         0o600)
+            fd = os.open(
+                self.path,
+                os.O_RDWR | os.O_CREAT | os.O_APPEND
+                | getattr(os, "O_NOFOLLOW", 0),
+                0o600)
             try:
                 with os.fdopen(fd, "r+b") as fh:
                     try:
