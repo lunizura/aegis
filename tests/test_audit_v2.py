@@ -495,6 +495,10 @@ def test_frontend_backend_contract_markers():
     assert 'id="btn-compact"' in INDEX_HTML
     assert "/compact" in INDEX_HTML
     assert "/api/presets" in INDEX_HTML
+    assert 'id="s-preset-edit"' in INDEX_HTML
+    assert 'id="s-preset-prompt"' in INDEX_HTML
+    assert 'id="btn-save-preset-prompt"' in INDEX_HTML
+    assert 'id="btn-reset-preset-prompt"' in INDEX_HTML
 
 
 # ------------------------------------------------ open network mode (sec/web)
@@ -789,3 +793,59 @@ def test_manager_server_cli_presets_and_compact(ws, tmp_path, capsys):
     assert "cybersec" in out and "research" in out and "study" in out
     assert main(["--config", str(cfg_path), "config", "set", "--preset", "study"]) == 0
     assert load_config(cfg_path)["preset"] == "study"
+
+
+def test_editable_preset_prompts_roundtrip(ws, tmp_path):
+    cfg_path = tmp_path / "cfg.json"
+    save_config(default_config(), cfg_path)
+    srv = make_server(port=0, workspace=str(ws),
+                      static_dir=str(REPO / "static"),
+                      config_path=str(cfg_path),
+                      session_dir=str(tmp_path / "sessions"),
+                      audit_path=str(tmp_path / "audit.jsonl"),
+                      auth_token=TOKEN)
+    th = threading.Thread(target=lambda: srv.serve_forever(0.05), daemon=True)
+    th.start()
+    try:
+        def req(method, path, body=None):
+            conn = http.client.HTTPConnection("127.0.0.1", srv.server_address[1], timeout=10)
+            hdrs = {"X-Aegis-Token": TOKEN}
+            payload = json.dumps(body) if body is not None else None
+            if payload is not None:
+                hdrs["Content-Type"] = "application/json"
+            conn.request(method, path, body=payload, headers=hdrs)
+            resp = conn.getresponse()
+            raw = resp.read().decode("utf-8", "replace")
+            conn.close()
+            return resp.status, json.loads(raw)
+
+        custom_cyb = "CUSTOM CYBERSEC PROMPT: run passive recon first."
+        st, saved = req("POST", "/api/config", {
+            "preset_prompts": {"cybersec": custom_cyb},
+        })
+        assert st == 200 and saved["preset_prompts"]["cybersec"] == custom_cyb
+
+        st, ps = req("GET", "/api/presets")
+        assert st == 200
+        by_id = {p["id"]: p for p in ps["presets"]}
+        assert by_id["cybersec"]["customized"] is True
+        assert by_id["cybersec"]["system_prompt"] == custom_cyb
+        assert "authorized scope" in by_id["cybersec"]["default_system_prompt"]
+
+        st, task = req("POST", "/api/tasks", {
+            "prompt": "probe", "preset": "cybersec", "mode": "full-auto",
+            "demo": True,
+        })
+        assert st == 201 and task["preset"] == "cybersec"
+        wait_until(lambda: req("GET", f"/api/tasks/{task['id']}")[1]["status"] == "done")
+        sys_msg = srv.manager._tasks[task["id"]]["_agent"].messages[0]["content"]
+        assert custom_cyb in sys_msg and "UNTRUSTED DATA" in sys_msg
+
+        # Reset back to default
+        st, reset_cfg = req("POST", "/api/config", {"preset_prompts": {}})
+        assert st == 200 and reset_cfg["preset_prompts"] == {}
+        st, ps2 = req("GET", "/api/presets")
+        assert st == 200 and {p["id"]: p for p in ps2["presets"]}["cybersec"]["customized"] is False
+    finally:
+        srv.shutdown()
+        srv.server_close()

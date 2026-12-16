@@ -177,6 +177,7 @@ class TaskManager:
             provider = self._make_provider(cfg, provider_name, demo, audit)
             caps = cfg.get("spend_caps") or {}
             preset_id = get_preset(preset or cfg.get("preset") or "general")["id"]
+            preset_override = (cfg.get("preset_prompts") or {}).get(preset_id)
             task: dict = {
                 "id": task_id, "prompt": prompt, "workspace": str(workspace),
                 "mode": mode or cfg.get("mode") or "approve-writes",
@@ -229,7 +230,7 @@ class TaskManager:
                 web_fetch_allowlist=cfg.get("web_fetch_allowlist") or [],
                 model_override=model_override or None,
                 preset=preset_id,
-                system_prompt=system_prompt,
+                system_prompt=system_prompt or preset_override,
                 context_config=cfg.get("context") or {},
                 # Demo tasks never spawn MCP servers.
                 mcp_servers=None if demo else (cfg.get("mcp_servers") or []))

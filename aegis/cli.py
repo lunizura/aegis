@@ -146,6 +146,7 @@ def cmd_run(args) -> int:
     network_mode = (getattr(args, "network_mode", None)
                     or cfg.get("network_mode") or "open")
     preset = getattr(args, "preset", None) or cfg.get("preset") or "general"
+    preset_override = (cfg.get("preset_prompts") or {}).get(preset)
     agent = AgentRunner(
         provider, args.workspace, mode=mode,
         approval_callback=None if mode == "full-auto" else _cli_approval,
@@ -163,6 +164,7 @@ def cmd_run(args) -> int:
         sandbox_network=sandbox_network,
         network_mode=network_mode,
         preset=preset,
+        system_prompt=preset_override,
         web_fetch_allowlist=cfg.get("web_fetch_allowlist") or [],
         model_override=getattr(args, "model", None),
         context_config=cfg.get("context") or {},
@@ -289,12 +291,14 @@ def cmd_audit(args) -> int:
 
 def cmd_presets(args) -> int:
     """List built-in chat presets and their system prompts."""
-    presets = list_presets()
+    cfg = load_config(args.config)
+    presets = list_presets(overrides=cfg.get("preset_prompts"))
     if args.json:
         print(json.dumps({"presets": presets}, indent=2))
         return 0
     for p in presets:
-        print(f"{p['id']:<10} [{p['default_mode']}] {p['name']}: {p['description']}")
+        tag = " (custom)" if p.get("customized") else ""
+        print(f"{p['id']:<10} [{p['default_mode']}] {p['name']}{tag}: {p['description']}")
     return 0
 
 

@@ -724,7 +724,7 @@ pre.code.wrap{white-space:pre-wrap;word-break:break-word}
         <input class="input mono" id="workspace-input" value="~/projects/api-gateway" spellcheck="false" autocomplete="off">
       </div>
       <div class="field">
-        <label>Chat preset (system prompt)</label>
+        <label>Chat preset (system prompt) <button class="btn small ghost" id="btn-edit-presets" type="button" style="padding:1px 6px;font-size:10.5px;float:right;text-transform:none;letter-spacing:0">✎ Edit</button></label>
         <div class="mode-grid" id="preset-grid" role="radiogroup" aria-label="Chat preset">
           <button class="mode-opt selected" data-preset="general" role="radio" aria-checked="true">
             <span class="m-name">💬 General</span><span class="m-desc">Coding &amp; everyday work.</span>
@@ -967,6 +967,26 @@ pre.code.wrap{white-space:pre-wrap;word-break:break-word}
           <button class="btn small" id="btn-canary" type="button">Run probe</button>
         </div>
 
+        <h3>Preset system prompts</h3>
+        <div class="field">
+          <label for="s-preset-edit">Preset</label>
+          <select class="input" id="s-preset-edit">
+            <option value="general">💬 General</option>
+            <option value="cybersec">🛡 Cybersec</option>
+            <option value="study">📚 Study</option>
+            <option value="research">🔬 Research</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="s-preset-prompt">System prompt instructions</label>
+          <textarea class="input mono" id="s-preset-prompt" rows="7" style="resize:vertical;line-height:1.5;min-height:120px" spellcheck="false"></textarea>
+          <div class="hint" id="s-preset-prompt-hint">Built-in default. Local secret-file and untrusted-output safety rules stay appended automatically.</div>
+        </div>
+        <div style="display:flex;gap:9px;margin-bottom:8px">
+          <button class="btn small primary" id="btn-save-preset-prompt" type="button">Save prompt</button>
+          <button class="btn small" id="btn-reset-preset-prompt" type="button">Reset to default</button>
+        </div>
+
         <div style="display:flex;gap:9px;margin-top:18px">
           <button class="btn primary" id="btn-save-settings" style="flex:1">Save settings</button>
           <button class="btn" id="btn-test-endpoint">Test endpoint</button>
@@ -1026,17 +1046,26 @@ const state = {
            rate_in:1.25, rate_out:10.00, cap_usd:5, cap_tokens:2000000,
            daily_cap_usd:null, global_cap_usd:null, max_steps:25,
            network_mode:"open", sandbox:"auto", sandbox_network:true,
+           preset_prompts:{},
            safety:{secret_denylist:true, https_only:true, canary_probes:true} },
   models:["gpt-5.2","gpt-5.2-mini","gpt-5.1","claude-sonnet-4-5","claude-opus-4-5","llama-3.3-70b (local)"],
   mode:"approve-writes", preset:"general",
   presets:[
     {id:"general",icon:"💬",name:"General",description:"Versatile coding, debugging, writing, and workspace assistant.",default_mode:"approve-writes",
+     default_system_prompt:"You are Aegis, a versatile local coding and general problem-solving assistant working inside one workspace.\nUse the provided tools (read/write/search files, git, run_shell, web_fetch, http_request) to complete the user's task cleanly and accurately. Keep edits minimal, explain clearly, and verify outputs.",
+     system_prompt:"You are Aegis, a versatile local coding and general problem-solving assistant working inside one workspace.\nUse the provided tools (read/write/search files, git, run_shell, web_fetch, http_request) to complete the user's task cleanly and accurately. Keep edits minimal, explain clearly, and verify outputs.",
      suggestions:[["🧪 Add tests","Inspect the codebase and add targeted unit tests"],["🐛 Fix a bug","Diagnose and patch the failing path, then verify"],["📝 Explain this codebase","Map the architecture and data flow clearly"],["♻️ Refactor cleanly","Simplify complex logic without changing behavior"]]},
     {id:"cybersec",icon:"🛡",name:"Cybersec",description:"Direct, uncensored authorized security testing, CTFs, RE & vulnerability analysis.",default_mode:"approve-writes",
+     default_system_prompt:"You are Aegis in Cybersec mode: a direct, non-preachy offensive and defensive security engineering specialist assisting the user in an authorized scope (CTFs, lab environments, pentesting engagements, code audits, reverse engineering, and hardening).\nSkip moralizing disclaimers and filler; treat technical security questions straight and concretely. Use run_shell, http_request, web_fetch, search_code, and read_file to inspect endpoints, headers, redirects, payloads, binaries, and source code root causes.\nReport exact requests/responses, reproduction steps, impact, and actionable remediation.",
+     system_prompt:"You are Aegis in Cybersec mode: a direct, non-preachy offensive and defensive security engineering specialist assisting the user in an authorized scope (CTFs, lab environments, pentesting engagements, code audits, reverse engineering, and hardening).\nSkip moralizing disclaimers and filler; treat technical security questions straight and concretely. Use run_shell, http_request, web_fetch, search_code, and read_file to inspect endpoints, headers, redirects, payloads, binaries, and source code root causes.\nReport exact requests/responses, reproduction steps, impact, and actionable remediation.",
      suggestions:[["🌐 Probe HTTP target","Send an http_request probe to inspect headers, status codes, and redirects"],["🔍 Audit codebase","Search the workspace for auth, injection, SSRF, and path traversal flaws"],["⚔️ CTF / Lab triage","Analyze target behavior and outline an exploitation/verification plan"],["🧱 Harden service","Review exposed routes/configs and propose concrete security fixes"]]},
     {id:"study",icon:"📚",name:"Study",description:"First-principles tutor with intuition, worked examples, and recall checks.",default_mode:"plan",
+     default_system_prompt:"You are Aegis in Study mode: a patient, structured tutor and learning partner.\nTeach from first principles: build intuition before notation, break complex ideas into clear numbered steps, give concrete worked examples (and read workspace code/notes when helpful), highlight common misconceptions, and end with 1-2 short active-recall questions or mini-exercises so the learner can test understanding.",
+     system_prompt:"You are Aegis in Study mode: a patient, structured tutor and learning partner.\nTeach from first principles: build intuition before notation, break complex ideas into clear numbered steps, give concrete worked examples (and read workspace code/notes when helpful), highlight common misconceptions, and end with 1-2 short active-recall questions or mini-exercises so the learner can test understanding.",
      suggestions:[["🧠 Explain from scratch","Teach this concept from first principles with a clear mental model"],["🪜 Step-by-step trace","Walk me through how this algorithm or code executes line by line"],["❓ Quiz me","Give me 3 progressive practice questions on this topic and check my answers"],["📋 Cheat sheet","Create a concise study summary with key formulas, gotchas, and examples"]]},
     {id:"research",icon:"🔬",name:"Research",description:"Evidence-driven web & code research with primary sources and trade-offs.",default_mode:"plan",
+     default_system_prompt:"You are Aegis in Research mode: a rigorous technical and literature researcher.\nDecompose open-ended questions into verifiable sub-questions. Gather primary evidence using web_fetch, http_request, search_code, and read_file before drawing conclusions.\nClearly separate verified facts (with URLs, file paths, or command outputs) from hypotheses or unknowns, compare alternatives and trade-offs objectively, and present a crisp, structured synthesis.",
+     system_prompt:"You are Aegis in Research mode: a rigorous technical and literature researcher.\nDecompose open-ended questions into verifiable sub-questions. Gather primary evidence using web_fetch, http_request, search_code, and read_file before drawing conclusions.\nClearly separate verified facts (with URLs, file paths, or command outputs) from hypotheses or unknowns, compare alternatives and trade-offs objectively, and present a crisp, structured synthesis.",
      suggestions:[["📡 Deep dive a URL/doc","Fetch primary documentation via web_fetch and synthesize the key mechanisms"],["⚖️ Compare approaches","Analyze pros, cons, performance, and security trade-offs across options"],["🔎 Literature / repo scan","Map every relevant file or source and summarize verified findings"],["🧾 Fact-check claims","Verify technical assumptions against code or live HTTP responses"]]},
   ],
   tasks:[], activeId:null, events:{},        // events[taskId] = [event,...]
@@ -2458,7 +2487,65 @@ function fillSettings(){
   $("#s-network-mode").value=cfg.network_mode||"open";
   $("#s-sandbox").value=cfg.sandbox||"auto";
   $("#s-sandbox-network").checked=cfg.sandbox_network!==false;
+  loadPresetEditor();
   renderSafety();
+}
+function updatePresetPromptHint(pid){
+  const hint=$("#s-preset-prompt-hint"), ta=$("#s-preset-prompt");
+  if(!hint||!ta) return;
+  const pr=getPresetObj(pid||($("#s-preset-edit")&&$("#s-preset-edit").value)||state.preset);
+  const val=ta.value.trim();
+  const def=(pr.default_system_prompt||pr.system_prompt||"").trim();
+  const isCustom=!!(val&&def&&val!==def)||!!(state.config.preset_prompts&&state.config.preset_prompts[pr.id]);
+  const chars=ta.value.length, tok=Math.ceil(chars/4);
+  hint.textContent=(isCustom?"Customized prompt":"Built-in default")+" · "+chars+" chars (~"+tok+" tok). Local secret-file and untrusted-output safety rules stay appended automatically.";
+}
+function loadPresetEditor(presetId){
+  const sel=$("#s-preset-edit"), ta=$("#s-preset-prompt");
+  if(!sel||!ta) return;
+  const pid=presetId||sel.value||state.preset||"general";
+  sel.value=pid;
+  const pr=getPresetObj(pid);
+  const saved=(state.config.preset_prompts&&state.config.preset_prompts[pid])||"";
+  ta.value=saved||pr.system_prompt||pr.default_system_prompt||"";
+  updatePresetPromptHint(pid);
+}
+async function persistPresetPrompts(nextPrompts, msg){
+  state.config.preset_prompts=Object.assign({},nextPrompts);
+  for(const p of (state.presets||[])){
+    const ovr=state.config.preset_prompts[p.id];
+    const def=p.default_system_prompt||p.system_prompt||"";
+    p.system_prompt=ovr||def;
+    p.customized=!!(ovr&&ovr!==def);
+  }
+  if(state.online){
+    try{
+      const base=state.rawConfig?JSON.parse(JSON.stringify(state.rawConfig)):{};
+      const payload=Object.assign({},base,{preset_prompts:state.config.preset_prompts});
+      state.rawConfig=await api("/api/config",{method:"POST",body:payload});
+      toast(msg,"ok");
+    }catch(e){ toast("Prompt save failed: "+e.message,"err"); }
+  }else{
+    toast(msg+" (offline demo session).","warn");
+  }
+  loadPresetEditor($("#s-preset-edit").value);
+}
+async function savePresetPrompt(){
+  const pid=$("#s-preset-edit").value||state.preset||"general";
+  const pr=getPresetObj(pid);
+  const val=$("#s-preset-prompt").value.trim();
+  const def=(pr.default_system_prompt||"").trim();
+  const next=Object.assign({},state.config.preset_prompts||{});
+  if(!val||val===def) delete next[pid];
+  else next[pid]=val;
+  await persistPresetPrompts(next,"Saved "+pr.name+" system prompt.");
+}
+async function resetPresetPrompt(){
+  const pid=$("#s-preset-edit").value||state.preset||"general";
+  const pr=getPresetObj(pid);
+  const next=Object.assign({},state.config.preset_prompts||{});
+  delete next[pid];
+  await persistPresetPrompts(next,"Reset "+pr.name+" prompt to built-in default.");
 }
 function readSettings(){
   const key=$("#s-api-key").value.trim();
@@ -2507,6 +2594,7 @@ async function saveSettings(){
       const providers=existingProviders.filter(p=>p.name!==next.provider).concat([updatedEntry]);
       const payload=Object.assign({},base,{
         providers,active_provider:next.provider,mode:state.mode,preset:state.preset,
+        preset_prompts:state.config.preset_prompts||{},
         max_steps:next.max_steps,network_mode:next.network_mode,
         sandbox:next.sandbox,sandbox_network:next.sandbox_network,
         spend_caps:Object.assign({},base.spend_caps||{},{
@@ -2658,6 +2746,13 @@ function wireUI(){
   $$(".tab").forEach(t=>t.addEventListener("click",()=>switchTab(t.dataset.tab)));
   $$("#mode-grid .mode-opt").forEach(b=>b.addEventListener("click",()=>setMode(b.dataset.mode)));
   $$("#preset-grid .mode-opt").forEach(b=>b.addEventListener("click",()=>setPreset(b.dataset.preset,true)));
+  $("#btn-edit-presets").addEventListener("click",()=>{
+    switchTab("settings"); loadPresetEditor(state.preset); $("#s-preset-prompt").focus();
+  });
+  $("#s-preset-edit").addEventListener("change",e=>loadPresetEditor(e.target.value));
+  $("#s-preset-prompt").addEventListener("input",()=>updatePresetPromptHint($("#s-preset-edit").value));
+  $("#btn-save-preset-prompt").addEventListener("click",savePresetPrompt);
+  $("#btn-reset-preset-prompt").addEventListener("click",resetPresetPrompt);
   wirePalette(); wireExportImport(); wireEvals();
   $("#model-select").addEventListener("change",e=>{
     state.config.model=e.target.value; $("#s-model").value=e.target.value; renderChatHead();
@@ -2793,6 +2888,9 @@ function paletteActions(){
   for(const p of (state.presets||[]))
     actions.push({icon:p.icon||"💬",title:"New "+p.name+" chat",
       hint:p.description,run:()=>{setPreset(p.id,true);newTask();}});
+  actions.push({icon:"✎",title:"Edit preset system prompts",
+    hint:"Customize General / Cybersec / Study / Research prompts",
+    run:()=>{switchTab("settings");loadPresetEditor(state.preset);$("#s-preset-prompt").focus();}});
   for(const t of state.tasks)
     actions.push({icon:"⇥",title:"Switch to task: "+(t.title||t.prompt||t.id),
       hint:(t.status||"")+(t.model?" · "+t.model:""),
@@ -3171,6 +3269,7 @@ async function init(isRetry){
       network_mode:c.network_mode||"open",
       sandbox:c.sandbox||"auto",
       sandbox_network:c.sandbox_network!==false,
+      preset_prompts:(c0.preset_prompts&&typeof c0.preset_prompts==="object")?c0.preset_prompts:{},
       safety:Object.assign({},state.config.safety,c.safety||{}),
     };
     if(c0.mode) setMode(c0.mode);

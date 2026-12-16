@@ -134,26 +134,39 @@ def get_preset(preset_id: Optional[str]) -> dict:
 
 
 def build_system_prompt(preset_id: Optional[str] = None,
-                        custom_prompt: Optional[str] = None) -> str:
+                        custom_prompt: Optional[str] = None,
+                        overrides: Optional[dict] = None) -> str:
     """Build a full system prompt combining preset (or custom) + safety footer."""
+    pid = get_preset(preset_id)["id"]
+    override = (overrides.get(pid)
+                if isinstance(overrides, dict) else None)
     if isinstance(custom_prompt, str) and custom_prompt.strip():
         base = custom_prompt.strip()[:16_000]
+    elif isinstance(override, str) and override.strip():
+        base = override.strip()[:16_000]
     else:
-        base = get_preset(preset_id)["system_prompt"]
+        base = PRESETS[pid]["system_prompt"]
     return f"{base}\n\n{CORE_SAFETY_FOOTER}"
 
 
-def list_presets() -> list[dict]:
+def list_presets(overrides: Optional[dict] = None) -> list[dict]:
     """Return public preset metadata in canonical display order."""
-    return [
-        {
+    ovr_map = overrides if isinstance(overrides, dict) else {}
+    out = []
+    for pid in PRESET_ORDER:
+        default_sp = PRESETS[pid]["system_prompt"]
+        ovr = ovr_map.get(pid)
+        custom = ovr.strip()[:16_000] if isinstance(ovr, str) and ovr.strip() else ""
+        customized = bool(custom and custom != default_sp)
+        out.append({
             "id": PRESETS[pid]["id"],
             "name": PRESETS[pid]["name"],
             "icon": PRESETS[pid]["icon"],
             "description": PRESETS[pid]["description"],
             "default_mode": PRESETS[pid]["default_mode"],
-            "system_prompt": PRESETS[pid]["system_prompt"],
+            "default_system_prompt": default_sp,
+            "system_prompt": custom or default_sp,
+            "customized": customized,
             "suggestions": list(PRESETS[pid]["suggestions"]),
-        }
-        for pid in PRESET_ORDER
-    ]
+        })
+    return out

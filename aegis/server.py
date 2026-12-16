@@ -442,7 +442,9 @@ class _Handler(BaseHTTPRequestHandler):
                 return self._json(200, cfg_out)
 
         if path == "/api/presets" and method == "GET":
-            return self._json(200, {"presets": list_presets()})
+            cfg = load_config(self.server.config_path)
+            return self._json(200, {
+                "presets": list_presets(overrides=cfg.get("preset_prompts"))})
 
         if path == "/api/models" and method == "GET":
             if (query.get("demo") or [""])[0] in ("1", "true"):

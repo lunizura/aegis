@@ -53,6 +53,7 @@ def default_config() -> dict:
         "active_provider": None,  # provider name
         "mode": DEFAULT_MODE,
         "preset": "general",
+        "preset_prompts": {},
         "max_steps": 25,
         # Per-task caps (max_*) plus cross-task ledger caps enforced
         # before every call (see aegis/ledger.py).  None = no cap.
@@ -124,6 +125,15 @@ def _normalise(config: dict) -> dict:
         cfg["mode"] = DEFAULT_MODE
     if cfg.get("preset") not in PRESET_IDS:
         cfg["preset"] = "general"
+    raw_pp = cfg.get("preset_prompts")
+    if isinstance(raw_pp, dict):
+        cfg["preset_prompts"] = {
+            str(k): v.strip()[:16_000]
+            for k, v in raw_pp.items()
+            if str(k) in PRESET_IDS and isinstance(v, str) and v.strip()
+        }
+    else:
+        cfg["preset_prompts"] = {}
     try:
         cfg["max_steps"] = max(1, min(200, int(cfg["max_steps"] or 25)))
     except (TypeError, ValueError, OverflowError):
@@ -284,7 +294,7 @@ def merge_masked_keys(incoming: dict, existing: dict) -> dict:
     if "sandbox_network" not in raw:
         incoming["sandbox_network"] = existing_norm["sandbox_network"]
     for key in ("context", "mcp_servers", "max_steps", "web_fetch_allowlist",
-                "network_mode", "preset"):
+                "network_mode", "preset", "preset_prompts"):
         if key not in raw:
             incoming[key] = copy.deepcopy(existing_norm[key])
     raw_caps = raw.get("spend_caps") if isinstance(
