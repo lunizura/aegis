@@ -16,4 +16,4 @@ aegis = "aegis.cli:main"
 include = ["aegis*"]
 
 [tool.setuptools.data-files]
-"share/aegis/static" = ["static/index.html"]
+"share/aegis/static" = ["static/index.html", "static/aegis.ico"]

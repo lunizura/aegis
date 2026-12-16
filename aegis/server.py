@@ -740,14 +740,29 @@ class _Handler(BaseHTTPRequestHandler):
 
 def serve(port: int = 8765, workspace: str = ".", static_dir=None,
           config_path=None, session_dir=None,
-          allow_any_workspace: bool = False) -> None:
-    server = make_server(port=port, workspace=workspace, static_dir=static_dir,
-                         config_path=config_path, session_dir=session_dir,
-                         allow_any_workspace=allow_any_workspace)
+          allow_any_workspace: bool = False,
+          open_browser: bool = False) -> None:
+    try:
+        server = make_server(port=port, workspace=workspace, static_dir=static_dir,
+                             config_path=config_path, session_dir=session_dir,
+                             allow_any_workspace=allow_any_workspace)
+    except OSError:
+        if not open_browser or port == 0:
+            raise
+        # Desktop-shortcut UX: if the default port is busy, fall back to an
+        # ephemeral port rather than flashing an error and exiting.
+        server = make_server(port=0, workspace=workspace, static_dir=static_dir,
+                             config_path=config_path, session_dir=session_dir,
+                             allow_any_workspace=allow_any_workspace)
     url = f"http://127.0.0.1:{server.server_address[1]}/?token={server.auth_token}"
     print(f"Aegis listening on {url}", flush=True)
     print(f"Auth token (X-Aegis-Token header): {server.auth_token}", flush=True)
     print(f"Workspace: {server.workspace}  (Ctrl-C to stop)", flush=True)
+    if open_browser:
+        import webbrowser
+        timer = threading.Timer(0.35, webbrowser.open, args=(url,))
+        timer.daemon = True
+        timer.start()
     try:
         server.serve_forever()
     except KeyboardInterrupt:

@@ -112,7 +112,8 @@ def cmd_serve(args) -> int:
     from .server import serve
     serve(port=args.port, workspace=args.workspace,
           static_dir=args.static_dir, config_path=args.config,
-          allow_any_workspace=bool(getattr(args, "allow_any_workspace", False)))
+          allow_any_workspace=bool(getattr(args, "allow_any_workspace", False)),
+          open_browser=bool(getattr(args, "open", False)))
     return 0
 
 
@@ -412,6 +413,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--static-dir", default=None)
     p.add_argument("--allow-any-workspace", action="store_true",
                    help="allow tasks outside the server workspace")
+    p.add_argument("--open", action="store_true",
+                   help="open the web UI automatically in your default browser")
     p.add_argument("--config", default=argparse.SUPPRESS)
     p.set_defaults(func=cmd_serve)
 

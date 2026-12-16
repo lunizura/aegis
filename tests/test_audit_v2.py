@@ -849,3 +849,26 @@ def test_editable_preset_prompts_roundtrip(ws, tmp_path):
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_cli_serve_open_browser_flag(ws):
+    from aegis.cli import build_parser
+    from aegis import server as srv_mod
+
+    args = build_parser().parse_args(["serve", "--open", "--port", "0"])
+    assert args.open is True and args.port == 0
+
+    opened = []
+    class _FakeSrv:
+        server_address = ("127.0.0.1", 43210)
+        auth_token = "tok123"
+        workspace = str(ws)
+        def serve_forever(self):
+            time.sleep(0.55)
+        def server_close(self):
+            pass
+
+    with mock.patch.object(srv_mod, "make_server", return_value=_FakeSrv()), \
+         mock.patch("webbrowser.open", side_effect=lambda u: opened.append(u)):
+        srv_mod.serve(port=0, workspace=str(ws), open_browser=True)
+    assert opened == ["http://127.0.0.1:43210/?token=tok123"]
