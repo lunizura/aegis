@@ -724,6 +724,23 @@ pre.code.wrap{white-space:pre-wrap;word-break:break-word}
         <input class="input mono" id="workspace-input" value="~/projects/api-gateway" spellcheck="false" autocomplete="off">
       </div>
       <div class="field">
+        <label>Chat preset (system prompt)</label>
+        <div class="mode-grid" id="preset-grid" role="radiogroup" aria-label="Chat preset">
+          <button class="mode-opt selected" data-preset="general" role="radio" aria-checked="true">
+            <span class="m-name">💬 General</span><span class="m-desc">Coding &amp; everyday work.</span>
+          </button>
+          <button class="mode-opt" data-preset="cybersec" role="radio" aria-checked="false">
+            <span class="m-name">🛡 Cybersec</span><span class="m-desc">Direct, uncensored sec work.</span>
+          </button>
+          <button class="mode-opt" data-preset="study" role="radio" aria-checked="false">
+            <span class="m-name">📚 Study</span><span class="m-desc">First-principles tutor.</span>
+          </button>
+          <button class="mode-opt" data-preset="research" role="radio" aria-checked="false">
+            <span class="m-name">🔬 Research</span><span class="m-desc">Deep web &amp; source dive.</span>
+          </button>
+        </div>
+      </div>
+      <div class="field">
         <label>Autonomy mode</label>
         <div class="mode-grid" id="mode-grid" role="radiogroup" aria-label="Autonomy mode">
           <button class="mode-opt" data-mode="plan" role="radio" aria-checked="false">
@@ -783,6 +800,7 @@ pre.code.wrap{white-space:pre-wrap;word-break:break-word}
       <button class="btn small ghost" id="btn-export" title="Export this session as redacted JSON (no API key)">⬇ Export</button>
       <button class="btn small ghost" id="btn-import" title="Import a previously exported session JSON">⬆ Import</button>
       <input type="file" id="import-file" accept=".json,application/json" hidden>
+      <button class="btn small ghost" id="btn-compact" title="Compress older turns to save tokens (/compact)">🗜 Compact</button>
       <button class="btn small ghost" id="btn-checkpoints" title="Restore a checkpoint (undo agent changes)">↩ Undo</button>
     </div>
     <div class="timeline" id="timeline" aria-label="Steps timeline"></div>
@@ -800,6 +818,7 @@ pre.code.wrap{white-space:pre-wrap;word-break:break-word}
       </div>
       <div class="composer-hints">
         <span><kbd>Ctrl</kbd>+<kbd>Enter</kbd> send</span>
+        <span><code>/compact</code> compress context</span>
         <span><kbd>Ctrl</kbd>+<kbd>K</kbd> command palette</span>
         <span><kbd>?</kbd> keyboard shortcuts</span>
         <span>🛡 secrets are redacted as <span class="redacted">•••</span> before display &amp; logging</span>
@@ -1009,7 +1028,17 @@ const state = {
            network_mode:"open", sandbox:"auto", sandbox_network:true,
            safety:{secret_denylist:true, https_only:true, canary_probes:true} },
   models:["gpt-5.2","gpt-5.2-mini","gpt-5.1","claude-sonnet-4-5","claude-opus-4-5","llama-3.3-70b (local)"],
-  mode:"approve-writes",
+  mode:"approve-writes", preset:"general",
+  presets:[
+    {id:"general",icon:"💬",name:"General",description:"Versatile coding, debugging, writing, and workspace assistant.",default_mode:"approve-writes",
+     suggestions:[["🧪 Add tests","Inspect the codebase and add targeted unit tests"],["🐛 Fix a bug","Diagnose and patch the failing path, then verify"],["📝 Explain this codebase","Map the architecture and data flow clearly"],["♻️ Refactor cleanly","Simplify complex logic without changing behavior"]]},
+    {id:"cybersec",icon:"🛡",name:"Cybersec",description:"Direct, uncensored authorized security testing, CTFs, RE & vulnerability analysis.",default_mode:"approve-writes",
+     suggestions:[["🌐 Probe HTTP target","Send an http_request probe to inspect headers, status codes, and redirects"],["🔍 Audit codebase","Search the workspace for auth, injection, SSRF, and path traversal flaws"],["⚔️ CTF / Lab triage","Analyze target behavior and outline an exploitation/verification plan"],["🧱 Harden service","Review exposed routes/configs and propose concrete security fixes"]]},
+    {id:"study",icon:"📚",name:"Study",description:"First-principles tutor with intuition, worked examples, and recall checks.",default_mode:"plan",
+     suggestions:[["🧠 Explain from scratch","Teach this concept from first principles with a clear mental model"],["🪜 Step-by-step trace","Walk me through how this algorithm or code executes line by line"],["❓ Quiz me","Give me 3 progressive practice questions on this topic and check my answers"],["📋 Cheat sheet","Create a concise study summary with key formulas, gotchas, and examples"]]},
+    {id:"research",icon:"🔬",name:"Research",description:"Evidence-driven web & code research with primary sources and trade-offs.",default_mode:"plan",
+     suggestions:[["📡 Deep dive a URL/doc","Fetch primary documentation via web_fetch and synthesize the key mechanisms"],["⚖️ Compare approaches","Analyze pros, cons, performance, and security trade-offs across options"],["🔎 Literature / repo scan","Map every relevant file or source and summarize verified findings"],["🧾 Fact-check claims","Verify technical assumptions against code or live HTTP responses"]]},
+  ],
   tasks:[], activeId:null, events:{},        // events[taskId] = [event,...]
   eventCursor:{}, streamControllers:{},
   usage:{in:0,out:0,cost:0}, ledgerUsage:null, context:null, taskUsage:{},
@@ -1273,18 +1302,22 @@ function renderTasks(){
   }).join("");
   $$(".task-item",list).forEach(el=>el.addEventListener("click",()=>selectTask(el.dataset.task)));
 }
+function getPresetObj(id){
+  return (state.presets||[]).find(p=>p.id===id)||(state.presets||[])[0]||{id:"general",icon:"💬",name:"General",description:"",default_mode:"approve-writes",suggestions:[]};
+}
 function renderChatHead(){
   const t=activeTask();
-  $("#chat-title").textContent=t?(t.title||t.prompt||"Task"):"New task";
+  const pr=getPresetObj((t&&t.preset)||state.preset);
+  $("#chat-title").textContent=t?(t.title||t.prompt||"Task"):("New "+pr.name+" chat");
   $("#chat-sub").textContent=t
-    ?[t.workspace,t.model||state.config.model,MODE_LABEL[t.mode]||t.mode].filter(Boolean).join("  ·  ")
-    :"Describe what to build — the agent plans, asks, then acts.";
+    ?[t.workspace,pr.icon+" "+pr.name,t.model||state.config.model,MODE_LABEL[t.mode]||t.mode].filter(Boolean).join("  ·  ")
+    :(pr.icon+" "+pr.name+" preset · "+pr.description);
   const st=t?normStatus(t.status):"idle";
   $("#chat-dot").className="dot "+cls(st);
   const chip=$("#chat-status"); chip.className="status-chip "+cls(st); chip.textContent=STATUS_LABEL[t&&t.status]||STATUS_LABEL[st]||st;
   const stopBtn=$("#btn-stop-task");
   if(stopBtn) stopBtn.style.display=(state.online&&t&&["planning","working","waiting"].includes(st))?"":"none";
-  $("#composer-ctx").textContent=(MODE_LABEL[state.mode]||state.mode)+" · "+($("#model-select").value||state.config.model)
+  $("#composer-ctx").textContent=pr.icon+" "+pr.name+" · "+(MODE_LABEL[state.mode]||state.mode)+" · "+($("#model-select").value||state.config.model)
     +(state.demo?" · offline demo":"");
 }
 function setTaskStatus(id,status){
@@ -1455,17 +1488,25 @@ function renderStream(keepScroll){
   const nearBottom=scroller.scrollHeight-scroller.scrollTop-scroller.clientHeight<160;
   const evs=state.activeId?(state.events[state.activeId]||[]):[];
   if(!evs.length){
+    const pr=getPresetObj(state.preset);
+    const presetCards=(state.presets||[]).map(p=>
+      '<button class="mode-opt'+(p.id===state.preset?" selected":"")+'" data-pick-preset="'+esc(p.id)+'" style="text-align:left">'
+      +'<span class="m-name">'+esc(p.icon+" "+p.name)+'</span><span class="m-desc">'+esc(p.description)+'</span></button>'
+    ).join("");
+    const sugs=(pr.suggestions&&pr.suggestions.length?pr.suggestions:[
+      ["🧪 Add tests","Cover the auth module with unit tests and run them"],
+      ["🐛 Fix a bug","Find why token refresh loops and patch it"],
+      ["📝 Explain this codebase","Map the architecture and write a walkthrough"],
+      ["♻️ Refactor cleanly","Simplify complex logic without changing behavior"],
+    ]);
     inner.innerHTML='<div class="welcome"><div class="logo-mark"><svg viewBox="0 0 24 24" fill="none"><path d="M12 2.5 20 5.8v6.1c0 5-3.4 8.2-8 9.6-4.6-1.4-8-4.6-8-9.6V5.8L12 2.5Z" fill="rgba(255,255,255,.22)" stroke="#fff" stroke-width="1.7" stroke-linejoin="round"/><path d="m8.6 12.1 2.4 2.4 4.5-4.9" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></div>'
-      +'<h1>What should we <span class="grad">build</span>?</h1>'
-      +"<p>Aegis plans first, asks before it writes or runs shell (depending on mode), "
-      +"and keeps your key and code on this machine. Every action lands in the audit log.</p>"
+      +'<h1>'+esc(pr.icon+" "+pr.name)+' <span class="grad">preset</span></h1>'
+      +'<p>'+esc(pr.description)+' Use <code>/compact</code> anytime to shrink long context.</p>'
+      +'<div class="mode-grid" style="margin:0 auto 14px;text-align:left">'+presetCards+'</div>'
       +'<div class="suggest-grid">'
-      +[["🧪 Add tests","Cover the auth module with unit tests and run them"],
-         ["🐛 Fix a bug","Find why token refresh loops and patch it"],
-         ["📝 Explain this codebase","Map the architecture and write a walkthrough"],
-         ["♻️ Refactor safely","Extract the rate limiter, checkpoint before each step"]]
-        .map(s=>'<button class="suggest" data-suggest="'+esc(s[1])+'"><b>'+esc(s[0])+"</b>"+esc(s[1])+"</button>").join("")
+      +sugs.map(s=>'<button class="suggest" data-suggest="'+esc(s[1])+'"><b>'+esc(s[0])+"</b>"+esc(s[1])+"</button>").join("")
       +"</div></div>";
+    $$("[data-pick-preset]",inner).forEach(b=>b.addEventListener("click",()=>setPreset(b.dataset.pickPreset,true)));
     $$("[data-suggest]",inner).forEach(b=>b.addEventListener("click",()=>{
       $("#composer").value=b.dataset.suggest; $("#composer").focus(); autoGrow();
     }));
@@ -1486,6 +1527,14 @@ function renderStream(keepScroll){
       case "done": return '<div class="strip done">✅ <span>'+safe(ev.data.summary||ev.data.message||(ev.data.steps?"Task complete ("+ev.data.steps+" steps).":"Task complete."))+"</span></div>";
       case "usage":
         return '<div class="strip usage"><div class="msg-usage" style="margin-top:0">'+usageFooterHTML(ev.data)+"</div></div>";
+      case "compaction": {
+        const d=ev.data||{};
+        const saved=d.saved_tokens!==undefined?d.saved_tokens:Math.max(0,(Number(d.before_tokens)||0)-(Number(d.after_tokens)||0));
+        return '<div class="strip usage">🗜 <span><b>Compacted ('+safe(d.method||"auto")+'):</b> '
+          +fmtNum(d.before_tokens)+" → "+fmtNum(d.after_tokens)+" tok · saved "
+          +fmtNum(saved)+" tok · "+(Number(d.dropped_messages)||0)+" msgs"
+          +(d.focus?(" · focus: "+safe(d.focus)):"")+"</span></div>";
+      }
       case "status": return ev.data&&ev.data.message
         ? '<div class="strip usage">◌ '+safe(ev.data.message)+"</div>" : "";
       default: return "";
@@ -1575,6 +1624,18 @@ function handleEvent(taskId,type,data){
       }
       break;
     }
+    case "compaction":
+      finishStreaming(taskId);
+      if(data.budget){
+        state.context=data.budget;
+        const cur=state.taskUsage[taskId]||{usage:Object.assign({},state.usage),context:null};
+        cur.context=data.budget;
+        state.taskUsage[taskId]=cur;
+        renderSpend();
+      }
+      pushEvent(taskId,{type:"compaction",data,at:Date.now()});
+      addAudit("sys","Compacted context ("+(data.method||"auto")+"): "+fmtNum(data.before_tokens)+" → "+fmtNum(data.after_tokens)+" tok");
+      break;
     case "done":
       finishStreaming(taskId);
       if(data.spend||data.context) applyUsage(data,taskId);
@@ -2267,22 +2328,51 @@ function autoGrow(){
     ? (c.value.length+" chars · ~"+Math.ceil(c.value.length/4)+" tok")
     : "";
 }
+async function compactActiveTask(focus){
+  const id=state.activeId;
+  if(!id){ toast("Start or select a chat session before compacting.","warn"); return; }
+  if(!state.online){
+    const evs=state.events[id]||[];
+    const before=Number(state.context&&state.context.estimated_tokens)||Math.max(1200,evs.length*450);
+    const after=Math.max(400,Math.round(before*0.35));
+    handleEvent(id,"compaction",{method:"extractive",before_tokens:before,after_tokens:after,saved_tokens:before-after,dropped_messages:Math.max(2,evs.length-3),focus:focus||"",budget:{estimated_tokens:after,max_tokens:120000}});
+    toast("🗜 Compacted: "+fmtNum(before)+" → "+fmtNum(after)+" tok (saved "+fmtNum(before-after)+")","ok");
+    return;
+  }
+  try{
+    const res=await api("/api/tasks/"+encodeURIComponent(id)+"/compact",{method:"POST",body:{focus:focus||""},timeout:30000});
+    if(res.method==="none"){
+      toast("Context is already compact ("+fmtNum(res.before_tokens)+" tok).","warn");
+      return;
+    }
+    if(!state.streamControllers[id]){
+      handleEvent(id,"compaction",res);
+      state.eventCursor[id]=(state.eventCursor[id]||0)+1;
+    }
+    toast("🗜 Compacted ("+res.method+"): "+fmtNum(res.before_tokens)+" → "+fmtNum(res.after_tokens)+" tok (saved "+fmtNum(res.saved_tokens)+")","ok");
+  }catch(e){ toast("Compaction failed: "+e.message,"err"); }
+}
 async function sendMessage(){
   const c=$("#composer"), text=c.value.trim();
   if(!text) return;
   c.value=""; autoGrow();
+  if(text.toLowerCase()==="/compact"||text.toLowerCase().startsWith("/compact ")){
+    const focus=text.slice(8).trim();
+    await compactActiveTask(focus);
+    return;
+  }
   if(!state.online){ runOfflineDemo(text); return; }
   try{
     if(state.newTaskPending||!state.activeId){
       const created=await api("/api/tasks",{method:"POST",body:{
         prompt:text, workspace:$("#workspace-input").value.trim(),
-        mode:state.mode, provider:$("#provider-select").value,
+        mode:state.mode, preset:state.preset, provider:$("#provider-select").value,
         model:$("#model-select").value }});
       const task=created.task||created;
       const id=task.id||task.task_id||("task-"+Date.now());
       state.tasks.unshift({id,title:task.title||text.slice(0,64),
         status:normStatus(task.status||"planning"),workspace:task.workspace||$("#workspace-input").value.trim(),
-        model:$("#model-select").value,mode:state.mode,updated_at:Date.now()});
+        preset:task.preset||state.preset,model:$("#model-select").value,mode:state.mode,updated_at:Date.now()});
       state.events[id]=[{type:"user",at:Date.now(),data:{text}}];
       state.eventCursor[id]=0;
       selectTask(id);
@@ -2416,7 +2506,7 @@ async function saveSettings(){
       });
       const providers=existingProviders.filter(p=>p.name!==next.provider).concat([updatedEntry]);
       const payload=Object.assign({},base,{
-        providers,active_provider:next.provider,mode:state.mode,
+        providers,active_provider:next.provider,mode:state.mode,preset:state.preset,
         max_steps:next.max_steps,network_mode:next.network_mode,
         sandbox:next.sandbox,sandbox_network:next.sandbox_network,
         spend_caps:Object.assign({},base.spend_caps||{},{
@@ -2516,6 +2606,7 @@ function wireUI(){
   $("#banner-demo").addEventListener("click",startDemo);
   $("#banner-retry").addEventListener("click",()=>init(true));
   $("#btn-checkpoints").addEventListener("click",showCheckpoints);
+  $("#btn-compact").addEventListener("click",()=>compactActiveTask());
   $("#btn-refresh-files").addEventListener("click",refreshFiles);
   $("#btn-refresh-audit").addEventListener("click",refreshAudit);
   $("#btn-verify-audit").addEventListener("click",async()=>{
@@ -2566,6 +2657,7 @@ function wireUI(){
   });
   $$(".tab").forEach(t=>t.addEventListener("click",()=>switchTab(t.dataset.tab)));
   $$("#mode-grid .mode-opt").forEach(b=>b.addEventListener("click",()=>setMode(b.dataset.mode)));
+  $$("#preset-grid .mode-opt").forEach(b=>b.addEventListener("click",()=>setPreset(b.dataset.preset,true)));
   wirePalette(); wireExportImport(); wireEvals();
   $("#model-select").addEventListener("change",e=>{
     state.config.model=e.target.value; $("#s-model").value=e.target.value; renderChatHead();
@@ -2643,6 +2735,17 @@ function setMode(mode){
     toast("⚡ Full auto: no approval prompts. Spend cap, secret denylist and audit still apply.","warn");
   renderChatHead();
 }
+function setPreset(presetId,applyDefaultMode){
+  const pr=getPresetObj(presetId);
+  state.preset=pr.id;
+  $$("#preset-grid .mode-opt").forEach(x=>{
+    x.classList.toggle("selected",x.dataset.preset===pr.id);
+    x.setAttribute("aria-checked",x.dataset.preset===pr.id?"true":"false");
+  });
+  if(applyDefaultMode&&pr.default_mode) setMode(pr.default_mode);
+  renderChatHead();
+  if(!state.activeId||state.newTaskPending) renderStream();
+}
 
 /* ---------------- command palette (Ctrl/Cmd+K) ---------------- */
 const palette={open:false,items:[],filtered:[],selected:0,lastFocus:null};
@@ -2664,6 +2767,7 @@ function fuzzyScore(query,text){
 function paletteActions(){
   const actions=[
     {icon:"＋",title:"New task",hint:"Start a fresh task",keys:"",run:()=>newTask()},
+    {icon:"🗜",title:"Compact conversation context (/compact)",hint:"Compress older turns to save tokens",run:()=>compactActiveTask()},
     {icon:"▶",title:"Run demo task",hint:"Scripted mock provider, no API key",run:()=>startDemo()},
     {icon:"🧪",title:"Run evals",hint:"Built-in safety + tool-use suite (offline)",run:()=>{switchTab("evals");runEvals();}},
     {icon:"🧪",title:"Open evals",hint:"View the eval suite and last results",run:()=>switchTab("evals")},
@@ -2686,6 +2790,9 @@ function paletteActions(){
     actions.push({icon:"◐",title:"Set mode: "+(MODE_LABEL[mode]||mode),
       hint:mode===state.mode?"Current mode":"Autonomy mode for the next task",
       run:()=>setMode(mode)});
+  for(const p of (state.presets||[]))
+    actions.push({icon:p.icon||"💬",title:"New "+p.name+" chat",
+      hint:p.description,run:()=>{setPreset(p.id,true);newTask();}});
   for(const t of state.tasks)
     actions.push({icon:"⇥",title:"Switch to task: "+(t.title||t.prompt||t.id),
       hint:(t.status||"")+(t.model?" · "+t.model:""),
@@ -3067,6 +3174,7 @@ async function init(isRetry){
       safety:Object.assign({},state.config.safety,c.safety||{}),
     };
     if(c0.mode) setMode(c0.mode);
+    if(c0.preset) setPreset(c0.preset,false);
     /* A masked key must never be echoed back as a real one. */
     if(state.config.api_key_masked&&!/•|\*/.test(state.config.api_key_masked))
       state.config.api_key_masked="sk-••••••••••••"+String(state.config.api_key_masked).slice(-4);
@@ -3078,6 +3186,9 @@ async function init(isRetry){
     state.online=true; state.demo=false;
     $("#offline-banner").classList.remove("show");
     refreshSandboxBadge();
+    try{ const p=await api("/api/presets");
+      const ps=asArray(p,["presets"]); if(ps.length) state.presets=ps;
+    }catch(e){}
     try{ const u=await api("/api/usage");
       state.ledgerUsage=u;
     }catch(e){}
@@ -3088,6 +3199,7 @@ async function init(isRetry){
       state.tasks=asArray(t,["tasks"]).map(x=>({
         id:x.id||x.task_id, title:x.title||x.prompt||"Task",
         status:normStatus(x.status||"idle"), workspace:x.workspace, model:x.model,
+        preset:x.preset||state.preset,
         mode:x.mode, updated_at:x.updated_at||x.created_at}));
       if(state.tasks.length){ state.activeId=state.tasks[0].id; state.newTaskPending=false; }
     }catch(e){}

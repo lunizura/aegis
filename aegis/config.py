@@ -15,6 +15,7 @@ import tempfile
 from pathlib import Path
 from typing import Optional
 
+from .presets import PRESET_IDS
 from .safety import SafetyError, is_masked_key, mask_key, validate_endpoint
 
 DEFAULT_MODE = "approve-writes"
@@ -51,6 +52,7 @@ def default_config() -> dict:
                                   #   rates are $/1M tokens
         "active_provider": None,  # provider name
         "mode": DEFAULT_MODE,
+        "preset": "general",
         "max_steps": 25,
         # Per-task caps (max_*) plus cross-task ledger caps enforced
         # before every call (see aegis/ledger.py).  None = no cap.
@@ -120,6 +122,8 @@ def _normalise(config: dict) -> dict:
     cfg["providers"] = list(providers_by_name.values())
     if cfg["mode"] not in MODES:
         cfg["mode"] = DEFAULT_MODE
+    if cfg.get("preset") not in PRESET_IDS:
+        cfg["preset"] = "general"
     try:
         cfg["max_steps"] = max(1, min(200, int(cfg["max_steps"] or 25)))
     except (TypeError, ValueError, OverflowError):
@@ -280,7 +284,7 @@ def merge_masked_keys(incoming: dict, existing: dict) -> dict:
     if "sandbox_network" not in raw:
         incoming["sandbox_network"] = existing_norm["sandbox_network"]
     for key in ("context", "mcp_servers", "max_steps", "web_fetch_allowlist",
-                "network_mode"):
+                "network_mode", "preset"):
         if key not in raw:
             incoming[key] = copy.deepcopy(existing_norm[key])
     raw_caps = raw.get("spend_caps") if isinstance(

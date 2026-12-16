@@ -52,8 +52,11 @@ stays on your machine.
   see the whole loop before trusting it with anything real.
 - **Command palette + shortcuts** — Ctrl/Cmd+K fuzzy actions, `?` help,
   Alt+1–6 tabs; session export/import (redacted, read-only imports).
-- **Context management** — calibrated token estimation, automatic
-  compaction of long sessions, ranked repo map, `@file` mentions.
+- **Context management & on-demand `/compact`** — calibrated token estimation,
+  automatic AND on-demand compaction (`/compact [focus]`, `🗜 Compact` button,
+  `POST /api/tasks/<id>/compact`), ranked repo map, `@file` mentions.
+- **Chat presets (ready system prompts)** — built-in `general`, `cybersec`,
+  `study`, and `research` profiles (`aegis presets`, `--preset`, UI switcher).
 - **MCP tools** — config-allowlisted local MCP servers (stdio) as extra
   approval-gated tools. The model can never choose a server.
 - **Multi-model routing** — cheap model plans/compacts, strong model

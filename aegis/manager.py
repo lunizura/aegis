@@ -15,6 +15,7 @@ from .agent import AgentRunner, default_session_dir
 from .config import (configured_secrets, default_config_path,
                      default_data_dir, get_provider, load_config)
 from .ledger import SpendLedger
+from .presets import get_preset
 from .safety import AuditLog, SafetyError, SpendTracker
 
 TERMINAL = ("done", "error", "cancelled")
@@ -147,7 +148,9 @@ class TaskManager:
                     provider_name: Optional[str] = None, demo: bool = False,
                     max_steps: Optional[int] = None,
                     model_override: Optional[str] = None,
-                    whitelist: Optional[list] = None) -> dict:
+                    whitelist: Optional[list] = None,
+                    preset: Optional[str] = None,
+                    system_prompt: Optional[str] = None) -> dict:
         if not prompt or not isinstance(prompt, str) \
                 or not prompt.strip():
             raise SafetyError("task prompt is required")
@@ -173,9 +176,11 @@ class TaskManager:
             audit = AuditLog(self.audit_path, extra_secrets=secrets)
             provider = self._make_provider(cfg, provider_name, demo, audit)
             caps = cfg.get("spend_caps") or {}
+            preset_id = get_preset(preset or cfg.get("preset") or "general")["id"]
             task: dict = {
                 "id": task_id, "prompt": prompt, "workspace": str(workspace),
                 "mode": mode or cfg.get("mode") or "approve-writes",
+                "preset": preset_id,
                 "demo": bool(demo), "status": "planning",
                 "provider": getattr(provider, "name", None),
                 "model": getattr(provider, "model", None),
@@ -223,6 +228,8 @@ class TaskManager:
                 network_mode=cfg.get("network_mode") or "open",
                 web_fetch_allowlist=cfg.get("web_fetch_allowlist") or [],
                 model_override=model_override or None,
+                preset=preset_id,
+                system_prompt=system_prompt,
                 context_config=cfg.get("context") or {},
                 # Demo tasks never spawn MCP servers.
                 mcp_servers=None if demo else (cfg.get("mcp_servers") or []))
@@ -344,6 +351,27 @@ class TaskManager:
             event.set()
         return {"task_id": task_id, "approved": bool(approved)}
 
+    def compact_task(self, task_id: str, focus: Optional[str] = None,
+                     keep_recent: Optional[int] = None) -> dict:
+        """Compact an idle/completed task's context on demand (/compact)."""
+        task = self._require(task_id)
+        with self._lock:
+            if task.get("imported") or task.get("persisted"):
+                raise SafetyError(
+                    "imported/reloaded sessions are read-only; start a new "
+                    "task to continue this work")
+            if task["status"] not in TERMINAL:
+                raise SafetyError(
+                    "wait for or stop the running turn before compacting")
+            agent = task.get("_agent")
+        if agent is None or not hasattr(agent, "compact_now"):
+            raise SafetyError("task session cannot be compacted")
+        res = agent.compact_now(focus=focus, keep_recent=keep_recent)
+        with self._lock:
+            task["updated_at"] = time.time()
+            self._events_cond.notify_all()
+        return {"task_id": task_id, **res}
+
     def send_message(self, task_id: str, message: str) -> dict:
         task = self._require(task_id)
         if not message or not isinstance(message, str) \
@@ -351,6 +379,11 @@ class TaskManager:
             raise SafetyError("message is required")
         if len(message) > 200_000:
             raise SafetyError("message too large")
+        stripped = message.strip()
+        if stripped.lower() == "/compact" or stripped.lower().startswith("/compact "):
+            focus = stripped[8:].strip() or None
+            res = self.compact_task(task_id, focus=focus)
+            return {**res, "compacted": True, "queued": False}
         with self._lock:
             if task.get("imported") or task.get("persisted"):
                 raise SafetyError(

@@ -32,6 +32,7 @@ from .config import (configured_secrets, default_config_path, get_provider,
                      save_config, wipe_config)
 from .ledger import SpendLedger, default_ledger_path
 from .manager import TERMINAL, TaskManager
+from .presets import list_presets
 from .providers import OpenAICompatibleProvider, ProviderError
 from .safety import (AuditLog, SafetyError, confine_path, redact_obj,
                      redact_secrets)
@@ -440,6 +441,9 @@ class _Handler(BaseHTTPRequestHandler):
                 cfg_out["workspace"] = self.server.workspace
                 return self._json(200, cfg_out)
 
+        if path == "/api/presets" and method == "GET":
+            return self._json(200, {"presets": list_presets()})
+
         if path == "/api/models" and method == "GET":
             if (query.get("demo") or [""])[0] in ("1", "true"):
                 from .mock import MockProvider
@@ -492,7 +496,9 @@ class _Handler(BaseHTTPRequestHandler):
                     max_steps=body.get("max_steps"),
                     model_override=body.get("model_override")
                     or body.get("model"),
-                    whitelist=body.get("whitelist"))
+                    whitelist=body.get("whitelist"),
+                    preset=body.get("preset"),
+                    system_prompt=body.get("system_prompt"))
                 return self._json(201, task)
 
         if path == "/api/demo" and method == "POST":
@@ -522,6 +528,11 @@ class _Handler(BaseHTTPRequestHandler):
                     task_id, bool(body["approved"]), body.get("request_id")))
             if len(parts) == 4 and parts[3] == "cancel" and method == "POST":
                 return self._json(200, manager.cancel_task(task_id))
+            if len(parts) == 4 and parts[3] == "compact" and method == "POST":
+                body = self._body_json()
+                return self._json(200, manager.compact_task(
+                    task_id, focus=body.get("focus"),
+                    keep_recent=body.get("keep_recent")))
             if len(parts) == 4 and parts[3] == "message" and method == "POST":
                 body = self._body_json()
                 return self._json(200, manager.send_message(

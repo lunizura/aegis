@@ -21,6 +21,7 @@ import sys
 from .config import (MODES, NETWORK_MODES, configured_secrets,
                      default_data_dir, get_provider, load_config, mask_config,
                      save_config, wipe_config)
+from .presets import PRESET_IDS, list_presets
 from .safety import AuditLog, SafetyError, SpendTracker
 
 
@@ -144,6 +145,7 @@ def cmd_run(args) -> int:
         sandbox_network = cfg.get("sandbox_network", True) is not False
     network_mode = (getattr(args, "network_mode", None)
                     or cfg.get("network_mode") or "open")
+    preset = getattr(args, "preset", None) or cfg.get("preset") or "general"
     agent = AgentRunner(
         provider, args.workspace, mode=mode,
         approval_callback=None if mode == "full-auto" else _cli_approval,
@@ -160,6 +162,7 @@ def cmd_run(args) -> int:
         or "auto",
         sandbox_network=sandbox_network,
         network_mode=network_mode,
+        preset=preset,
         web_fetch_allowlist=cfg.get("web_fetch_allowlist") or [],
         model_override=getattr(args, "model", None),
         context_config=cfg.get("context") or {},
@@ -284,6 +287,17 @@ def cmd_audit(args) -> int:
     return 0
 
 
+def cmd_presets(args) -> int:
+    """List built-in chat presets and their system prompts."""
+    presets = list_presets()
+    if args.json:
+        print(json.dumps({"presets": presets}, indent=2))
+        return 0
+    for p in presets:
+        print(f"{p['id']:<10} [{p['default_mode']}] {p['name']}: {p['description']}")
+    return 0
+
+
 def cmd_config(args) -> int:
     import shutil
     action = args.config_action or "show"
@@ -310,6 +324,8 @@ def cmd_config(args) -> int:
         cfg = load_config(args.config)
         if getattr(args, "mode", None) is not None:
             cfg["mode"] = args.mode
+        if getattr(args, "preset", None) is not None:
+            cfg["preset"] = args.preset
         if getattr(args, "network_mode", None) is not None:
             cfg["network_mode"] = args.network_mode
         if getattr(args, "sandbox", None) is not None:
@@ -401,6 +417,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--auto", action="store_true",
                    help="full-auto mode (no approvals)")
     p.add_argument("--mode", choices=MODES, default=None)
+    p.add_argument("--preset", choices=PRESET_IDS, default=None,
+                   help="chat preset / system prompt profile")
     p.add_argument("--demo", action="store_true",
                    help="use the scripted mock provider (no network)")
     p.add_argument("--provider", default=None)
@@ -467,6 +485,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--config", default=argparse.SUPPRESS)
     p.set_defaults(func=cmd_eval)
 
+    p = sub.add_parser("presets", help="list built-in chat presets")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_presets)
+
     p = sub.add_parser("config", help="show / set-provider / set / wipe config")
     p.add_argument("config_action", nargs="?",
                    choices=["show", "set-provider", "set", "wipe"],
@@ -483,6 +505,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--cheap-input-rate", type=float, default=None)
     p.add_argument("--cheap-output-rate", type=float, default=None)
     p.add_argument("--mode", choices=MODES, default=None)
+    p.add_argument("--preset", choices=PRESET_IDS, default=None)
     p.add_argument("--network-mode", choices=NETWORK_MODES, default=None)
     p.add_argument("--sandbox", choices=["auto", "always", "never"], default=None)
     p.add_argument("--sandbox-network", choices=["on", "off"], default=None)

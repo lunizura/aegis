@@ -18,6 +18,7 @@ responses.
 |---|---|
 | `GET /api/config` | Current config with API keys masked (`api_key_set` indicates presence) and the server `workspace`. |
 | `POST /api/config` | Save config. Posting back a masked key preserves the stored key (omitted `mcp_servers`/`context`/`max_steps`/`sandbox`/global+daily caps are preserved). Non-HTTPS remote base URLs are rejected (`400`). |
+| `GET /api/presets` | List built-in chat presets (`general`, `cybersec`, `study`, `research`) with system prompts and starter prompts. |
 | `GET /api/models?provider=<name>` | List models from the provider's `/models`. `?demo=1` returns the mock model. |
 | `POST /api/canary` | Run the canary probe (audit-logged and metered). Body: `{"provider": "<name>"}` or `{"demo": true}`. |
 | `GET /api/sandbox` | Effective OS shell sandbox level (`bubblewrap`, `firejail`, `sandbox-exec`, or `none`) and network state. |
@@ -53,13 +54,14 @@ approval-gated).
 | Route | Description |
 |---|---|
 | `GET /api/tasks` | `{tasks: [...], inbox: [...]}` — task summaries (status, mode, provider/model, checkpoints, todos, spend, event count) and recent completions. |
-| `POST /api/tasks` | Create a task. Body: `{"prompt", "workspace"?, "mode"?, "provider"?, "demo"?, "max_steps"?}` → `201` task. |
+| `POST /api/tasks` | Create a task. Body: `{"prompt", "workspace"?, "mode"?, "preset"?, "system_prompt"?, "provider"?, "demo"?, "max_steps"?}` → `201` task. |
 | `POST /api/demo` | Create a mock-provider demo task (defaults to `full-auto`). Body fields optional: `prompt`, `workspace`, `mode`. |
 | `GET /api/tasks/<id>` | One task summary, or `404`. |
 | `DELETE /api/tasks/<id>` | Cancel if running and delete task + persisted session file. |
 | `GET /api/tasks/<id>/events?since=<n>` | SSE stream of task events (`id:` + `data:` JSON), honouring `Last-Event-ID`; closes after the terminal event. |
 | `POST /api/tasks/<id>/approve` | Body `{"approved": true|false, "request_id": "..."}` resolves a pending approval (`request_id` required). |
 | `POST /api/tasks/<id>/cancel` | Cancel an in-flight or waiting task cleanly. |
+| `POST /api/tasks/<id>/compact` | Compress older turns on demand (`{"focus"?, "keep_recent"?}`). Also triggered by sending `/compact [focus]` via `/message`. |
 | `POST /api/tasks/<id>/message` | Body `{"message": "…"}` — queued if the task is running, otherwise starts a follow-up turn in the same session. |
 | `GET /api/tasks/<id>/export?include_audit=1` | Download a redacted `aegis-session` v1 JSON export. |
 | `POST /api/sessions/import` | Validate and import an `aegis-session` v1 JSON transcript as a read-only task. |

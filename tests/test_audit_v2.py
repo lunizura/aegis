@@ -491,6 +491,10 @@ def test_frontend_backend_contract_markers():
     assert ".msg-usage" in INDEX_HTML
     assert 'id="composer-tokens"' in INDEX_HTML
     assert "usageFooterHTML" in INDEX_HTML
+    assert 'id="preset-grid"' in INDEX_HTML
+    assert 'id="btn-compact"' in INDEX_HTML
+    assert "/compact" in INDEX_HTML
+    assert "/api/presets" in INDEX_HTML
 
 
 # ------------------------------------------------ open network mode (sec/web)
@@ -672,3 +676,116 @@ def test_agent_usage_event_carries_model_cost_and_context(ws, session_dir, scrip
     assert ev["call_cost_usd"] == pytest.approx(0.002)
     assert isinstance(ev["context"], dict) and "max_tokens" in ev["context"]
     assert "estimated_tokens" in ev["context"] and "fraction_used" in ev["context"]
+
+
+def test_presets_and_system_prompts(ws, session_dir, scripted):
+    from aegis.presets import build_system_prompt, get_preset, list_presets
+
+    presets = list_presets()
+    assert [p["id"] for p in presets] == ["general", "cybersec", "study", "research"]
+    for p in presets:
+        built = build_system_prompt(p["id"])
+        assert p["system_prompt"] in built
+        assert "UNTRUSTED DATA" in built
+    assert "authorized scope" in get_preset("cybersec")["system_prompt"]
+    assert "first principles" in get_preset("study")["system_prompt"]
+    assert "primary evidence" in get_preset("research")["system_prompt"]
+    with pytest.raises(SafetyError, match="unknown preset"):
+        get_preset("bogus")
+
+    agent = AgentRunner(scripted(), ws, mode="plan", preset="cybersec",
+                        session_dir=session_dir)
+    assert agent.preset == "cybersec"
+    assert "Cybersec mode" in agent.messages[0]["content"]
+
+
+def test_agent_compact_now_with_focus_and_budget_fallback(ws, session_dir, scripted):
+    provider = scripted(script=[
+        ("Concise focused summary preserving auth tokens and /login.", []),
+    ])
+    agent = AgentRunner(provider, ws, mode="full-auto", session_dir=session_dir)
+    for i in range(6):
+        agent.messages.append({"role": "user", "content": f"Turn {i}: inspect module auth_{i}.py " + "x" * 200})
+        agent.messages.append({"role": "assistant", "content": f"Checked auth_{i}.py and found detail " + "y" * 200})
+    before_len = len(agent.messages)
+    res = agent.compact_now(focus="keep auth endpoints", keep_recent=2)
+    assert res["method"] == "model"
+    assert res["after_tokens"] < res["before_tokens"]
+    assert res["saved_tokens"] > 0
+    assert res["focus"] == "keep auth endpoints"
+    assert len(agent.messages) < before_len
+    assert agent.compactions == 1
+    assert any("keep auth endpoints" in str(m.get("content") or "")
+               for m in provider.calls[-1])
+    assert any(e["type"] == "compaction" and e.get("manual") is True
+               for e in agent.events)
+
+    # Spend cap hit: falls back cleanly to extractive compaction without failing
+    agent.spend = SpendTracker(max_tokens=1)
+    agent.spend.prompt_tokens = 10
+    for i in range(6, 12):
+        agent.messages.append({"role": "user", "content": f"More work {i} " + "z" * 200})
+        agent.messages.append({"role": "assistant", "content": f"More output {i} " + "w" * 200})
+    res2 = agent.compact_now(keep_recent=2)
+    assert res2["method"] == "extractive"
+    assert res2["after_tokens"] < res2["before_tokens"]
+
+
+def test_manager_server_cli_presets_and_compact(ws, tmp_path, capsys):
+    cfg_path = tmp_path / "cfg.json"
+    cfg = default_config()
+    save_config(cfg, cfg_path)
+    srv = make_server(port=0, workspace=str(ws),
+                      static_dir=str(REPO / "static"),
+                      config_path=str(cfg_path),
+                      session_dir=str(tmp_path / "sessions"),
+                      audit_path=str(tmp_path / "audit.jsonl"),
+                      auth_token=TOKEN)
+    th = threading.Thread(target=lambda: srv.serve_forever(0.05), daemon=True)
+    th.start()
+    try:
+        def req(method, path, body=None):
+            conn = http.client.HTTPConnection("127.0.0.1", srv.server_address[1], timeout=10)
+            hdrs = {"X-Aegis-Token": TOKEN}
+            payload = json.dumps(body) if body is not None else None
+            if payload is not None:
+                hdrs["Content-Type"] = "application/json"
+            conn.request(method, path, body=payload, headers=hdrs)
+            resp = conn.getresponse()
+            raw = resp.read().decode("utf-8", "replace")
+            conn.close()
+            return resp.status, json.loads(raw)
+
+        st, ps = req("GET", "/api/presets")
+        assert st == 200 and [p["id"] for p in ps["presets"]] == [
+            "general", "cybersec", "study", "research"]
+
+        st, task = req("POST", "/api/demo", {"prompt": "demo"})
+        assert st == 201 and task["preset"] == "general"
+        wait_until(lambda: req("GET", f"/api/tasks/{task['id']}")[1]["status"] == "done")
+
+        # Grow transcript enough to verify on-demand /compact over both endpoints
+        agent = srv.manager._tasks[task["id"]]["_agent"]
+        for i in range(6):
+            agent.messages.append({"role": "user", "content": f"User note {i} " + "a" * 200})
+            agent.messages.append({"role": "assistant", "content": f"Reply note {i} " + "b" * 200})
+
+        st, comp = req("POST", f"/api/tasks/{task['id']}/compact",
+                       {"focus": "findings", "keep_recent": 2})
+        assert st == 200 and comp["saved_tokens"] > 0 and comp["focus"] == "findings"
+
+        for i in range(4):
+            agent.messages.append({"role": "user", "content": f"Extra {i} " + "c" * 200})
+            agent.messages.append({"role": "assistant", "content": f"Out {i} " + "d" * 200})
+        st, comp2 = req("POST", f"/api/tasks/{task['id']}/message",
+                        {"message": "/compact keep endpoints"})
+        assert st == 200 and comp2["compacted"] is True and comp2["saved_tokens"] > 0
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    assert main(["--config", str(cfg_path), "presets"]) == 0
+    out = capsys.readouterr().out
+    assert "cybersec" in out and "research" in out and "study" in out
+    assert main(["--config", str(cfg_path), "config", "set", "--preset", "study"]) == 0
+    assert load_config(cfg_path)["preset"] == "study"
