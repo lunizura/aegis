@@ -85,8 +85,16 @@ stays on your machine.
   persistent ledger (`python -m aegis usage`), 80% warning, hard stop
   checked before every paid call.
 - **OS shell sandbox** — bubblewrap/firejail/sandbox-exec when available:
-  workspace-only, network off by default, secrets masked, UI badge shows
-  the effective level. `sandbox: always` refuses shell without it.
+  workspace-only, secrets masked, network on by default for security/web work
+  (toggleable via `sandbox_network: false` / `--no-sandbox-network`), UI badge
+  shows the effective level. `sandbox: always` refuses shell without it.
+- **Unrestricted outbound web & HTTP testing (`network_mode: "open"` default)** —
+  built-in `web_fetch` (with `raw` + `verify_tls`) and `http_request` (custom
+  method, headers, body, redirect & TLS toggles), plus outbound shell tools
+  (`curl`, `nc`, `nmap`, etc.) run freely for cybersecurity research and API
+  testing while workspace confinement, secret-file blocks, and redaction remain
+  enforced. Switch to `network_mode: "restricted"` for strict HTTPS-only
+  public-IP SSRF pinning and approval-gated web access.
 - **Prompt-injection wrapping** — tool output is fed back to the model
   explicitly labelled as untrusted data, and instruction-like content
   ("ignore previous instructions…") is flagged in the UI and audit log.
@@ -155,9 +163,9 @@ python -m aegis config wipe          # overwrite + delete stored keys
 
 | Mode | File writes | Shell | Web fetch | Use when |
 |---|---|---|---|---|
-| `plan` | refused | refused | refused | Exploring / reviewing; agent can only read and plan |
-| `approve-writes` (default) | your approval | runs (denylist still applies) | your approval | Normal work with a checkpoint on every change |
-| `approve-shell` | runs | your approval | your approval | You trust edits more than commands |
+| `plan` | refused | refused | allowed (`open`) / refused (`restricted`) | Exploring / read-only recon; mutating HTTP still refused |
+| `approve-writes` (default) | your approval | runs (denylist still applies) | open (`open`) / approval (`restricted`) | Normal coding & cybersecurity work with write checkpoints |
+| `approve-shell` | runs | your approval | open (`open`) / approval (`restricted`) | You trust edits more than commands |
 | `full-auto` | runs | runs | runs | Throwaway workspace, tight spend cap, you accept the risk |
 
 Denylists, confinement, redaction, and spend caps apply in **every** mode.

@@ -902,6 +902,11 @@ pre.code.wrap{white-space:pre-wrap;word-break:break-word}
             <input class="input mono" id="s-cap-global-usd" type="number" step="0.50" min="0" placeholder="none"></div>
           <div class="field"><label for="s-max-steps">Max steps / turn</label>
             <input class="input mono" id="s-max-steps" type="number" step="1" min="1" max="200" value="25"></div>
+          <div class="field"><label for="s-network-mode">Outbound network</label>
+            <select class="input" id="s-network-mode">
+              <option value="open">open (unrestricted web / HTTP / security tools)</option>
+              <option value="restricted">restricted (HTTPS public-IP + approval gated)</option>
+            </select></div>
           <div class="field"><label for="s-sandbox">Shell OS sandbox</label>
             <select class="input" id="s-sandbox">
               <option value="auto">auto (use if available)</option>
@@ -914,12 +919,12 @@ pre.code.wrap{white-space:pre-wrap;word-break:break-word}
         <h3>Safety &amp; canary</h3>
         <div class="toggle-row">
           <div class="t-main"><div class="t-name">Sandbox network access</div>
-            <div class="t-desc">Allow outbound network inside the OS shell sandbox (off by default).</div></div>
-          <label class="switch"><input type="checkbox" id="s-sandbox-network"><span class="track"></span></label>
+            <div class="t-desc">Allow outbound network inside the OS shell sandbox (on by default).</div></div>
+          <label class="switch"><input type="checkbox" id="s-sandbox-network" checked><span class="track"></span></label>
         </div>
         <div class="toggle-row">
-          <div class="t-main"><div class="t-name">Always-on guards</div>
-            <div class="t-desc">Workspace confinement, <span class="inline-code">.env</span>/key denylist, secret redaction, HTTPS-only remote endpoints, and no-redirect protection are always enforced server-side.</div></div>
+          <div class="t-main"><div class="t-name">Always-on local guards</div>
+            <div class="t-desc">Workspace confinement, <span class="inline-code">.env</span>/key denylist, secret redaction, and HTTPS-only remote model endpoints remain enforced server-side.</div></div>
         </div>
         <div class="toggle-row">
           <div class="t-main"><div class="t-name">Model identity canary probe</div>
@@ -985,7 +990,7 @@ const state = {
            model:"gpt-5.2", cheap_model:"", strong_model:"",
            rate_in:1.25, rate_out:10.00, cap_usd:5, cap_tokens:2000000,
            daily_cap_usd:null, global_cap_usd:null, max_steps:25,
-           sandbox:"auto", sandbox_network:false,
+           network_mode:"open", sandbox:"auto", sandbox_network:true,
            safety:{secret_denylist:true, https_only:true, canary_probes:true} },
   models:["gpt-5.2","gpt-5.2-mini","gpt-5.1","claude-sonnet-4-5","claude-opus-4-5","llama-3.3-70b (local)"],
   mode:"approve-writes",
@@ -2279,8 +2284,9 @@ function fillSettings(){
   $("#s-cap-daily-usd").value=cfg.daily_cap_usd||"";
   $("#s-cap-global-usd").value=cfg.global_cap_usd||"";
   $("#s-max-steps").value=cfg.max_steps||25;
+  $("#s-network-mode").value=cfg.network_mode||"open";
   $("#s-sandbox").value=cfg.sandbox||"auto";
-  $("#s-sandbox-network").checked=!!cfg.sandbox_network;
+  $("#s-sandbox-network").checked=cfg.sandbox_network!==false;
   renderSafety();
 }
 function readSettings(){
@@ -2299,6 +2305,7 @@ function readSettings(){
     daily_cap_usd:numOrNull("s-cap-daily-usd"),
     global_cap_usd:numOrNull("s-cap-global-usd"),
     max_steps:Math.max(1,Math.min(200,Number($("#s-max-steps").value)||25)),
+    network_mode:$("#s-network-mode").value||"open",
     sandbox:$("#s-sandbox").value||"auto",
     sandbox_network:$("#s-sandbox-network").checked,
     safety:{secret_denylist:true,https_only:true,canary_probes:true},
@@ -2329,7 +2336,8 @@ async function saveSettings(){
       const providers=existingProviders.filter(p=>p.name!==next.provider).concat([updatedEntry]);
       const payload=Object.assign({},base,{
         providers,active_provider:next.provider,mode:state.mode,
-        max_steps:next.max_steps,sandbox:next.sandbox,sandbox_network:next.sandbox_network,
+        max_steps:next.max_steps,network_mode:next.network_mode,
+        sandbox:next.sandbox,sandbox_network:next.sandbox_network,
         spend_caps:Object.assign({},base.spend_caps||{},{
           max_cost_usd:next.cap_usd,max_tokens:next.cap_tokens,
           daily_max_cost_usd:next.daily_cap_usd,global_max_cost_usd:next.global_cap_usd,
@@ -2972,8 +2980,9 @@ async function init(isRetry){
       daily_cap_usd:c.daily_cap_usd||null,
       global_cap_usd:c.global_cap_usd||null,
       max_steps:Number(c.max_steps)||25,
+      network_mode:c.network_mode||"open",
       sandbox:c.sandbox||"auto",
-      sandbox_network:!!c.sandbox_network,
+      sandbox_network:c.sandbox_network!==false,
       safety:Object.assign({},state.config.safety,c.safety||{}),
     };
     if(c0.mode) setMode(c0.mode);

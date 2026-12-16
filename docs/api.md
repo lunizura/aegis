@@ -35,13 +35,18 @@ Config shape:
   ],
   "active_provider": "relay",
   "mode": "approve-writes",
+  "network_mode": "open",
+  "sandbox": "auto",
+  "sandbox_network": true,
   "max_steps": 25,
   "spend_caps": {"max_tokens": null, "max_cost_usd": null}
 }
 ```
 
 Rates are USD per 1M tokens. Modes: `plan`, `approve-writes`,
-`approve-shell`, `full-auto`.
+`approve-shell`, `full-auto`. `network_mode`: `open` (default, unrestricted
+outbound web/HTTP/shell networking) or `restricted` (HTTPS-only public-IP +
+approval-gated).
 
 ## Tasks
 

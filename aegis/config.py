@@ -19,6 +19,7 @@ from .safety import SafetyError, is_masked_key, mask_key, validate_endpoint
 
 DEFAULT_MODE = "approve-writes"
 MODES = ("plan", "approve-writes", "approve-shell", "full-auto")
+NETWORK_MODES = ("open", "restricted")
 
 
 def _xdg_base(env_name: str, fallback: Path) -> Path:
@@ -58,12 +59,15 @@ def default_config() -> dict:
                        "global_max_cost_usd": None,
                        "daily_max_tokens": None,
                        "daily_max_cost_usd": None},
+        # Outbound network policy for cybersecurity / web testing:
+        # open = unrestricted outbound HTTP/HTTPS/shell network access;
+        # restricted = HTTPS-only public-IP web_fetch + approval gate + strict shell net denylist.
+        "network_mode": "open",
         # OS sandbox for run_shell (see aegis/sandbox.py):
         # auto = use bubblewrap/firejail/sandbox-exec when available,
         # always = refuse shell without one, never = no confinement.
-        # Network inside the sandbox is off unless explicitly enabled.
         "sandbox": "auto",
-        "sandbox_network": False,
+        "sandbox_network": True,
         # Context management (see aegis/context.py).
         "context": {"max_tokens": 120_000, "compaction_threshold": 0.8,
                     "keep_recent_messages": 12, "repo_map": True,
@@ -147,9 +151,14 @@ def _normalise(config: dict) -> dict:
         "daily_max_tokens": _pos_int(caps.get("daily_max_tokens")),
         "daily_max_cost_usd": _pos_float(caps.get("daily_max_cost_usd")),
     }
+    if cfg.get("network_mode") not in NETWORK_MODES:
+        cfg["network_mode"] = "open"
     if cfg.get("sandbox") not in ("auto", "always", "never"):
         cfg["sandbox"] = "auto"
-    cfg["sandbox_network"] = cfg.get("sandbox_network") is True
+    raw_sn = (config.get("sandbox_network")
+              if isinstance(config, dict) and "sandbox_network" in config
+              else True)
+    cfg["sandbox_network"] = raw_sn if isinstance(raw_sn, bool) else False
     ctx = cfg["context"] if isinstance(cfg["context"], dict) else {}
 
     def _ctx_int(key, default, floor):
@@ -270,7 +279,8 @@ def merge_masked_keys(incoming: dict, existing: dict) -> dict:
         incoming["sandbox"] = existing_norm["sandbox"]
     if "sandbox_network" not in raw:
         incoming["sandbox_network"] = existing_norm["sandbox_network"]
-    for key in ("context", "mcp_servers", "max_steps", "web_fetch_allowlist"):
+    for key in ("context", "mcp_servers", "max_steps", "web_fetch_allowlist",
+                "network_mode"):
         if key not in raw:
             incoming[key] = copy.deepcopy(existing_norm[key])
     raw_caps = raw.get("spend_caps") if isinstance(

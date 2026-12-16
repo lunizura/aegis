@@ -10,7 +10,7 @@ calls to the OpenAI-compatible endpoint you configure.
 |---|---|
 | `aegis/safety.py` | Security primitives: workspace confinement (symlink/hardlink-aware), secret-file denylist + session whitelist, secret redaction/masking, destructive-shell denylist, endpoint/fetch URL validation, per-task spend tracking, prompt-injection detection/wrapping, hash-chained redacted audit log. |
 | `aegis/ledger.py` | Persistent cross-task global + daily spend ledger (`0600`), fail-closed on corruption, remaining-token budget helper. |
-| `aegis/sandbox.py` | OS shell sandboxing (`bubblewrap`, `firejail`, `sandbox-exec`) with nested secret masking, network-off default, and probe validation. |
+| `aegis/sandbox.py` | OS shell sandboxing (`bubblewrap`, `firejail`, `sandbox-exec`) with nested secret masking, configurable `sandbox_network` (on by default), and probe validation. |
 | `aegis/context.py` | Self-calibrating token estimator, model/extractive compaction, cached repo map, confined `@file` mentions. |
 | `aegis/mcp.py` | Config-allowlisted stdio MCP client with process-group cleanup, schema redaction, output caps, and untrusted wrapping. |
 | `aegis/sessions.py` | Redacted, schema-validated `aegis-session` v1 export and read-only import. |
@@ -18,7 +18,7 @@ calls to the OpenAI-compatible endpoint you configure.
 | `aegis/config.py` | Config at `~/.config/aegis/config.json` (`0600`, dir `0700`, atomic writes): providers, routing, caps, sandbox, `web_fetch_allowlist`, MCP allowlist. |
 | `aegis/providers.py` | OpenAI-compatible client: `/chat/completions` (streaming + non-streaming, `max_tokens`, `stream_options` fallback) and `/models`; no redirects; TLS on; 429 retry; JSON-text tool fallback; sanity checks; canary probe. |
 | `aegis/mock.py` | Scripted offline provider for demo mode and smoke tests. |
-| `aegis/tools.py` | Tool executor + schemas: `read_file` (with line ranges), `write_file`, `edit_file`, `delete_file`, `list_dir`, `glob_files`, `search_code`, `run_shell`, `git_status`, `git_diff`, `web_fetch` (IP-pinned + allowlist), `todo_write`. |
+| `aegis/tools.py` | Tool executor + schemas: `read_file` (with line ranges), `write_file`, `edit_file`, `delete_file`, `list_dir`, `glob_files`, `search_code`, `run_shell`, `git_status`, `git_diff`, `web_fetch`, `http_request`, `todo_write`. |
 | `aegis/agent.py` | Agent loop: modes, approval diff previews, checkpoints/undo, stuck-loop breaker, model-drift detection, cancellation, session persistence (`0600`). |
 | `aegis/manager.py` | Multi-task manager: threads, approvals, cancellation, MCP lifecycle cleanup, persisted session reload on startup, inbox, audit verification. |
 | `aegis/server.py` | Loopback-only HTTP server: authenticated UI/static, JSON API, SSE streams, token/Host/Origin/CSRF checks. |
@@ -33,10 +33,11 @@ calls to the OpenAI-compatible endpoint you configure.
 2. Each step: check the spend cap → send history + tool schemas to the
    provider (streaming tokens to the UI) → record usage/cost (warn at 80%,
    hard-stop at 100%) → sanity-check the response.
-3. Tool calls are gated by mode: refused in `plan`, paused for approval in
-   `approve-writes`/`approve-shell` (web fetch always asks except in
-   `full-auto`), executed immediately in `full-auto`. Denylists and
-   confinement apply regardless.
+3. Tool calls are gated by mode: writes/shell are refused in `plan` (read-only
+   HTTP/web is allowed when `network_mode="open"`), paused for approval in
+   `approve-writes`/`approve-shell`, executed immediately in `full-auto`
+   (network tools run freely in `open` mode or ask in `restricted` mode).
+   Workspace confinement, secret-file denylists, and redaction apply regardless.
 4. Before any write, the current file content is snapshotted as a
    checkpoint. Undo restores newest-first down to the chosen checkpoint.
 5. Tool output is redacted, wrapped as untrusted data, flagged if it looks

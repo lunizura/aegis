@@ -18,9 +18,9 @@ import sys
 # Only config/safety at module level: --help and `config show` should
 # not pay for the agent, providers (ssl/urllib), or the ledger.  The
 # heavy imports happen inside the commands that need them.
-from .config import (MODES, configured_secrets, default_data_dir,
-                     get_provider, load_config, mask_config, save_config,
-                     wipe_config)
+from .config import (MODES, NETWORK_MODES, configured_secrets,
+                     default_data_dir, get_provider, load_config, mask_config,
+                     save_config, wipe_config)
 from .safety import AuditLog, SafetyError, SpendTracker
 
 
@@ -125,6 +125,14 @@ def cmd_run(args) -> int:
                                           or "approve-writes")
     caps = cfg.get("spend_caps") or {}
     printer, print_state = _make_event_printer()
+    if getattr(args, "no_sandbox_network", False):
+        sandbox_network = False
+    elif getattr(args, "sandbox_network", False):
+        sandbox_network = True
+    else:
+        sandbox_network = cfg.get("sandbox_network", True) is not False
+    network_mode = (getattr(args, "network_mode", None)
+                    or cfg.get("network_mode") or "open")
     agent = AgentRunner(
         provider, args.workspace, mode=mode,
         approval_callback=None if mode == "full-auto" else _cli_approval,
@@ -139,8 +147,8 @@ def cmd_run(args) -> int:
             cfg, getattr(args, "ledger", None)),
         sandbox_mode=getattr(args, "sandbox", None) or cfg.get("sandbox")
         or "auto",
-        sandbox_network=bool(getattr(args, "sandbox_network", False)
-                             or cfg.get("sandbox_network")),
+        sandbox_network=sandbox_network,
+        network_mode=network_mode,
         web_fetch_allowlist=cfg.get("web_fetch_allowlist") or [],
         model_override=getattr(args, "model", None),
         context_config=cfg.get("context") or {},
@@ -291,6 +299,8 @@ def cmd_config(args) -> int:
         cfg = load_config(args.config)
         if getattr(args, "mode", None) is not None:
             cfg["mode"] = args.mode
+        if getattr(args, "network_mode", None) is not None:
+            cfg["network_mode"] = args.network_mode
         if getattr(args, "sandbox", None) is not None:
             cfg["sandbox"] = args.sandbox
         if getattr(args, "sandbox_network", None) is not None:
@@ -394,6 +404,10 @@ def build_parser() -> argparse.ArgumentParser:
                    help="OS sandbox for shell (default: config, auto)")
     p.add_argument("--sandbox-network", action="store_true",
                    help="allow network inside the shell sandbox")
+    p.add_argument("--no-sandbox-network", action="store_true",
+                   help="disable network inside the shell sandbox")
+    p.add_argument("--network-mode", choices=NETWORK_MODES, default=None,
+                   help="outbound network policy (default: config, open)")
     p.add_argument("--ledger", default=None,
                    help="spend ledger path (default: data dir)")
     p.add_argument("--config", default=argparse.SUPPRESS)
@@ -458,6 +472,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--cheap-input-rate", type=float, default=None)
     p.add_argument("--cheap-output-rate", type=float, default=None)
     p.add_argument("--mode", choices=MODES, default=None)
+    p.add_argument("--network-mode", choices=NETWORK_MODES, default=None)
     p.add_argument("--sandbox", choices=["auto", "always", "never"], default=None)
     p.add_argument("--sandbox-network", choices=["on", "off"], default=None)
     p.add_argument("--max-steps", type=int, default=None)

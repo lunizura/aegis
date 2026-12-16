@@ -32,7 +32,11 @@ _SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv",
 
 WRITE_TOOLS = {"write_file", "edit_file", "delete_file"}
 SHELL_TOOLS = {"run_shell"}
-# web_fetch always needs approval except in full-auto mode (caller decides).
+NETWORK_TOOLS = {"web_fetch", "http_request"}
+READ_ONLY_HTTP_METHODS = {"GET", "HEAD", "OPTIONS"}
+_VALID_HTTP_METHODS = {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"}
+# In restricted mode, web_fetch/http_request need approval except in full-auto.
+# In open mode, network tools run freely without an approval prompt.
 
 # Decoded file contents for search_code, shared across executors (the
 # HTTP layer builds a fresh ToolExecutor per request).  Keyed by absolute
@@ -225,8 +229,19 @@ TOOL_SCHEMAS = [
     _schema("git_status", "git status --porcelain in the workspace.", {}, []),
     _schema("git_diff", "git diff in the workspace.",
             {"path": {"type": "string"}}, []),
-    _schema("web_fetch", "Fetch an https URL as text (approval-gated).",
-            {"url": {"type": "string"}}, ["url"]),
+    _schema("web_fetch", "Fetch an http/https URL as text (or raw HTTP response).",
+            {"url": {"type": "string"},
+             "raw": {"type": "boolean"},
+             "verify_tls": {"type": "boolean"}}, ["url"]),
+    _schema("http_request", "Send a full HTTP/HTTPS request with custom method, "
+                            "headers, body, redirect and TLS options.",
+            {"url": {"type": "string"},
+             "method": {"type": "string"},
+             "headers": {"type": "object"},
+             "body": {"type": "string"},
+             "follow_redirects": {"type": "boolean"},
+             "verify_tls": {"type": "boolean"},
+             "timeout": {"type": "number"}}, ["url"]),
     _schema("todo_write", "Replace the task todo list.",
             {"todos": {"type": "array", "items": {"type": "object",
                         "properties": {"text": {"type": "string"},
@@ -244,7 +259,8 @@ class ToolExecutor:
                  sandbox_mode: str = "auto",
                  sandbox_network: bool = False,
                  web_fetch_allowlist=None,
-                 cancel_event: Optional[threading.Event] = None):
+                 cancel_event: Optional[threading.Event] = None,
+                 network_mode: str = "restricted"):
         self.workspace = resolve_workspace(workspace)
         self.whitelist = set(whitelist or ())
         self.audit = audit
@@ -253,6 +269,8 @@ class ToolExecutor:
         self.allow_web_fetch = allow_web_fetch
         self.sandbox_mode = sandbox_mode
         self.sandbox_network = bool(sandbox_network)
+        self.network_mode = (network_mode if network_mode in ("open", "restricted")
+                             else "restricted")
         self.web_fetch_allowlist = [
             str(h).strip().lower() for h in (web_fetch_allowlist or ())
             if isinstance(h, str) and h.strip()]
@@ -848,7 +866,7 @@ class ToolExecutor:
                 timed_out, overflow.is_set())
 
     def run_shell(self, command: str, timeout: float = 30) -> str:
-        assert_shell_allowed(command)
+        assert_shell_allowed(command, network_mode=self.network_mode)
         if self.cancel_event and self.cancel_event.is_set():
             raise SafetyError("task cancelled")
         try:
@@ -972,21 +990,22 @@ class ToolExecutor:
         return out
 
     # -- network / planning --------------------------------------------------
-    def web_fetch(self, url: str) -> str:
-        """Fetch an https URL as text, SSRF-hardened.
+    def _check_allowlist(self, host: str, tool_name: str) -> None:
+        if self.web_fetch_allowlist:
+            if not any(host == allowed or host.endswith("." + allowed)
+                       for allowed in self.web_fetch_allowlist):
+                raise SafetyError(
+                    f"{tool_name} blocked: host {host!r} is not in "
+                    "web_fetch_allowlist")
 
-        The model chooses this URL, so it must not reach loopback /
-        private / link-local (cloud metadata) addresses: the hostname
-        is resolved first, *every* resulting IP must be globally
-        routable, and the TLS connection is then pinned to a validated
-        IP (with SNI + certificate verification against the original
-        hostname) so a rebinding DNS answer cannot swap in a private
-        address between check and connect.  Redirects are refused.
-        """
-        if not self.allow_web_fetch:
-            raise SafetyError("web_fetch requires user approval")
-        # Lazy: urllib.request + providers (ssl etc.) are ~half the
-        # import cost of this module and only needed for this one tool.
+    def _perform_http(self, *, url: str, method: str = "GET",
+                      headers: Optional[dict] = None,
+                      body: Optional[str] = None,
+                      follow_redirects: bool = False,
+                      verify_tls: bool = True,
+                      timeout: float = 20,
+                      strip_html: bool = False,
+                      tool_name: str = "web_fetch") -> str:
         import html
         import http.client
         import ssl
@@ -995,74 +1014,208 @@ class ToolExecutor:
         import urllib.request
 
         from .providers import ProviderError, _NoRedirect
-        url = validate_fetch_url(url)
+
+        is_open = self.network_mode == "open"
+        if not is_open and not self.allow_web_fetch:
+            raise SafetyError(f"{tool_name} requires user approval")
+        if not is_open and not verify_tls:
+            raise SafetyError(
+                f"{tool_name} cannot disable TLS verification in restricted mode")
+
+        method_u = str(method or "GET").strip().upper()
+        if method_u not in _VALID_HTTP_METHODS:
+            raise SafetyError(f"unsupported HTTP method: {method!r}")
+
+        try:
+            req_timeout = float(timeout if timeout is not None else 20)
+        except (TypeError, ValueError):
+            req_timeout = 20.0
+        if not math.isfinite(req_timeout):
+            req_timeout = 20.0
+        req_timeout = max(1.0, min(req_timeout, 120.0))
+
+        req_headers = {"User-Agent": "Aegis/0.2"}
+        if headers is not None:
+            if not isinstance(headers, dict):
+                raise SafetyError("headers must be an object/dict")
+            for k, v in list(headers.items())[:50]:
+                ks = str(k).strip()
+                vs = str(v)
+                if not ks or "\r" in ks or "\n" in ks or "\r" in vs or "\n" in vs:
+                    raise SafetyError("invalid header name or value")
+                req_headers[ks] = vs
+
+        data_bytes = None
+        if body is not None:
+            if not isinstance(body, str):
+                body = json.dumps(body, default=str)
+            data_bytes = body.encode("utf-8")
+
+        url = validate_fetch_url(url, allow_http=is_open)
         parsed = urllib.parse.urlparse(url)
-        if parsed.scheme != "https":
-            raise SafetyError("web_fetch requires an https URL")
         host = (parsed.hostname or "").lower()
-        if self.web_fetch_allowlist:
-            if not any(host == allowed or host.endswith("." + allowed)
-                       for allowed in self.web_fetch_allowlist):
-                raise SafetyError(
-                    f"web_fetch blocked: host {host!r} is not in "
-                    "web_fetch_allowlist")
-        port = parsed.port or 443
-        try:
-            infos = socket.getaddrinfo(host, port, proto=socket.IPPROTO_TCP)
-        except OSError as exc:
-            raise SafetyError(f"web_fetch DNS failed for {host}: {exc}") \
-                from exc
-        addresses = []
-        for info in infos:
-            ip = ipaddress.ip_address(info[4][0])
-            if not ip.is_global:
-                raise SafetyError(
-                    f"web_fetch blocked: {host} resolves to non-public "
-                    f"address {ip}")
-            addresses.append(info[4])
-        if not addresses:
-            raise SafetyError(f"web_fetch DNS returned no addresses for {host}")
+        self._check_allowlist(host, tool_name)
 
-        pinned = (addresses[0][0], addresses[0][1])
-        context = ssl.create_default_context()
+        if is_open:
+            context = (ssl.create_default_context() if verify_tls
+                       else ssl._create_unverified_context())
+            allowlist = self.web_fetch_allowlist
 
-        class _PinnedHTTPSConnection(http.client.HTTPSConnection):
-            def connect(self):  # connect to the validated IP only
-                raw = socket.create_connection(pinned, self.timeout)
-                self.sock = context.wrap_socket(raw, server_hostname=host)
+            class _ReturnRedirect(urllib.request.HTTPRedirectHandler):
+                def redirect_request(self, req, fp, code, msg, hdrs, newurl):
+                    return None
 
-        class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
-            def https_open(self, req):
-                return self.do_open(_PinnedHTTPSConnection, req,
-                                    context=context)
+            class _CappedRedirect(urllib.request.HTTPRedirectHandler):
+                def __init__(self):
+                    self.hops = 0
 
-        req = urllib.request.Request(url, headers={"User-Agent": "Aegis/0.2"})
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}),
-                                             _NoRedirect(),
-                                             _PinnedHTTPSHandler())
-        try:
-            with opener.open(req, timeout=20) as resp:
-                ctype = (resp.headers.get_content_type()
-                         if resp.headers else "")
-                if ctype and not (ctype.startswith("text/")
-                                  or ctype in ("application/json",
-                                               "application/xml",
-                                               "application/xhtml+xml")):
+                def redirect_request(self, req, fp, code, msg, hdrs, newurl):
+                    self.hops += 1
+                    if self.hops > 5:
+                        raise SafetyError(f"{tool_name} exceeded 5 redirects")
+                    target = validate_fetch_url(newurl, allow_http=True)
+                    rhost = (urllib.parse.urlparse(target).hostname or "").lower()
+                    if allowlist and not any(
+                            rhost == a or rhost.endswith("." + a)
+                            for a in allowlist):
+                        raise SafetyError(
+                            f"{tool_name} redirect blocked: host {rhost!r} "
+                            "is not in web_fetch_allowlist")
+                    return super().redirect_request(
+                        req, fp, code, msg, hdrs, target)
+
+            handlers = [
+                urllib.request.HTTPSHandler(context=context),
+                _CappedRedirect() if follow_redirects else _ReturnRedirect(),
+            ]
+            opener = urllib.request.build_opener(*handlers)
+        else:
+            if parsed.scheme != "https":
+                raise SafetyError(f"{tool_name} requires an https URL")
+            port = parsed.port or 443
+            try:
+                infos = socket.getaddrinfo(host, port, proto=socket.IPPROTO_TCP)
+            except OSError as exc:
+                raise SafetyError(f"{tool_name} DNS failed for {host}: {exc}") \
+                    from exc
+            addresses = []
+            for info in infos:
+                ip = ipaddress.ip_address(info[4][0])
+                if not ip.is_global:
                     raise SafetyError(
-                        f"web_fetch refused content type {ctype}")
-                raw = resp.read(256_001)
-                if len(raw) > 256_000:
-                    raw = raw[:256_000]
-                raw = raw.decode("utf-8", "replace")
+                        f"{tool_name} blocked: {host} resolves to non-public "
+                        f"address {ip}")
+                addresses.append(info[4])
+            if not addresses:
+                raise SafetyError(
+                    f"{tool_name} DNS returned no addresses for {host}")
+
+            pinned = (addresses[0][0], addresses[0][1])
+            context = ssl.create_default_context()
+
+            class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+                def connect(self):  # connect to the validated IP only
+                    raw = socket.create_connection(pinned, self.timeout)
+                    self.sock = context.wrap_socket(raw, server_hostname=host)
+
+            class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
+                def https_open(self, req):
+                    return self.do_open(_PinnedHTTPSConnection, req,
+                                        context=context)
+
+            opener = urllib.request.build_opener(
+                urllib.request.ProxyHandler({}),
+                _NoRedirect(),
+                _PinnedHTTPSHandler())
+
+        req = urllib.request.Request(
+            url, data=data_bytes, headers=req_headers, method=method_u)
+
+        def _extract_response(resp_obj, fallback_url):
+            status = getattr(resp_obj, "status", None) \
+                or getattr(resp_obj, "code", 200)
+            reason = getattr(resp_obj, "reason", None) \
+                or getattr(resp_obj, "msg", "") or ""
+            final_url = (resp_obj.geturl()
+                         if hasattr(resp_obj, "geturl") else fallback_url)
+            hdrs_obj = getattr(resp_obj, "headers", None)
+            ctype = (hdrs_obj.get_content_type()
+                     if hdrs_obj and hasattr(hdrs_obj, "get_content_type")
+                     else "")
+            if strip_html and not is_open and ctype and not (
+                    ctype.startswith("text/")
+                    or ctype in ("application/json", "application/xml",
+                                 "application/xhtml+xml")):
+                raise SafetyError(f"{tool_name} refused content type {ctype}")
+            raw_bytes = resp_obj.read(256_001)
+            truncated = len(raw_bytes) > 256_000
+            if truncated:
+                raw_bytes = raw_bytes[:256_000]
+            if strip_html:
+                text_body = raw_bytes.decode("utf-8", "replace")
+                text_body = re.sub(r"(?is)<(script|style).*?>.*?</\1>", " ", text_body)
+                text_body = re.sub(r"(?s)<[^>]+>", " ", text_body)
+                return re.sub(r"\s+", " ", html.unescape(text_body)).strip()
+            hdr_lines = []
+            if hdrs_obj and hasattr(hdrs_obj, "items"):
+                for hk, hv in list(hdrs_obj.items())[:60]:
+                    hdr_lines.append(f"{hk}: {hv}")
+            hdr_block = "\n".join(hdr_lines)
+            if b"\0" in raw_bytes:
+                body_str = (f"[binary body: {len(raw_bytes)} bytes"
+                            + (f", content-type: {ctype}" if ctype else "")
+                            + "]")
+            else:
+                body_str = raw_bytes.decode("utf-8", "replace")
+            if truncated:
+                body_str += "\n[... body truncated at 256000 bytes]"
+            return (f"HTTP {status} {reason}".strip()
+                    + f"\nURL: {final_url}\n{hdr_block}\n\n{body_str}")
+
+        try:
+            with opener.open(req, timeout=req_timeout) as resp:
+                return _extract_response(resp, url)
+        except urllib.error.HTTPError as err:
+            if is_open or tool_name == "http_request":
+                try:
+                    return _extract_response(err, url)
+                finally:
+                    try:
+                        err.close()
+                    except Exception:
+                        pass
+            raise SafetyError(f"{tool_name} failed: {err}") from err
         except SafetyError:
             raise
-        except ProviderError as exc:  # redirect attempt
-            raise SafetyError(f"web_fetch blocked: {exc}") from exc
+        except ProviderError as exc:  # redirect attempt in restricted mode
+            raise SafetyError(f"{tool_name} blocked: {exc}") from exc
         except (urllib.error.URLError, OSError, ValueError) as exc:
-            raise SafetyError(f"web_fetch failed: {exc}") from exc
-        text = re.sub(r"(?is)<(script|style).*?>.*?</\1>", " ", raw)
-        text = re.sub(r"(?s)<[^>]+>", " ", text)
-        return re.sub(r"\s+", " ", html.unescape(text)).strip()
+            raise SafetyError(f"{tool_name} failed: {exc}") from exc
+
+    def web_fetch(self, url: str, raw: bool = False,
+                  verify_tls: bool = True) -> str:
+        """Fetch an http/https URL as text (or raw HTTP response in open mode)."""
+        return self._perform_http(
+            url=url, method="GET",
+            follow_redirects=(self.network_mode == "open"),
+            verify_tls=bool(verify_tls),
+            strip_html=not bool(raw),
+            tool_name="web_fetch")
+
+    def http_request(self, url: str, method: str = "GET",
+                     headers: Optional[dict] = None,
+                     body: Optional[str] = None,
+                     follow_redirects: bool = False,
+                     verify_tls: bool = True,
+                     timeout: float = 20) -> str:
+        """Send an HTTP/HTTPS request and return status, headers, and body."""
+        return self._perform_http(
+            url=url, method=method, headers=headers, body=body,
+            follow_redirects=bool(follow_redirects),
+            verify_tls=bool(verify_tls),
+            timeout=timeout,
+            strip_html=False,
+            tool_name="http_request")
 
     def todo_write(self, todos: list) -> str:
         if not isinstance(todos, list):

@@ -219,7 +219,8 @@ class TaskManager:
                 ledger=None if demo else SpendLedger.from_config(
                     cfg, self.ledger_path),
                 sandbox_mode=cfg.get("sandbox") or "auto",
-                sandbox_network=bool(cfg.get("sandbox_network")),
+                sandbox_network=cfg.get("sandbox_network", True) is not False,
+                network_mode=cfg.get("network_mode") or "open",
                 web_fetch_allowlist=cfg.get("web_fetch_allowlist") or [],
                 model_override=model_override or None,
                 context_config=cfg.get("context") or {},

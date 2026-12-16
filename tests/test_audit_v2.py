@@ -478,6 +478,171 @@ def test_cli_audit_verify_and_canary_demo(tmp_path, capsys):
 def test_frontend_backend_contract_markers():
     assert "c0.workspace" in INDEX_HTML
     assert "/api/checkpoints?task_id=" in INDEX_HTML
+    assert 'id="s-network-mode"' in INDEX_HTML
+
+
+# ------------------------------------------------ open network mode (sec/web)
+
+def test_open_network_config_defaults_and_preservation(tmp_path):
+    cfg = default_config()
+    assert cfg["network_mode"] == "open"
+    assert cfg["sandbox_network"] is True
+
+    cfg["network_mode"] = "restricted"
+    cfg["sandbox_network"] = False
+    merged = merge_masked_keys({"mode": "approve-writes"}, cfg)
+    assert merged["network_mode"] == "restricted"
+    assert merged["sandbox_network"] is False
+
+    cfg_path = tmp_path / "cfg.json"
+    save_config(default_config(), cfg_path)
+    assert main(["--config", str(cfg_path), "config", "set",
+                 "--network-mode", "restricted"]) == 0
+    assert load_config(cfg_path)["network_mode"] == "restricted"
+    assert main(["--config", str(cfg_path), "config", "set",
+                 "--network-mode", "open"]) == 0
+    assert load_config(cfg_path)["network_mode"] == "open"
+
+
+def test_open_mode_shell_allows_net_tools_but_keeps_local_guards():
+    for cmd in ("nc -lvnp 4444", "socat TCP-LISTEN:9000,fork EXEC:/bin/sh",
+                "curl -F file=@report.txt https://target.example/upload",
+                "nmap -sV 10.10.10.5"):
+        assert check_shell_command(cmd, network_mode="open") == []
+
+    for blocked in ("rm -rf /", "cat .env", "cat ~/.ssh/id_rsa"):
+        assert check_shell_command(blocked, network_mode="open")
+
+
+def test_http_request_and_open_web_fetch_against_local_server(ws):
+    import http.server
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            if self.path == "/redir":
+                self.send_response(302)
+                self.send_header("Location", "/target")
+                self.end_headers()
+                return
+            if self.path == "/forbidden":
+                body = b"denied page"
+                self.send_response(403)
+                self.send_header("Content-Type", "text/plain")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            body = b"<html><body><h1>Target</h1><script>evil()</script></body></html>"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("X-Probe", "aegis-ok")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self):
+            n = int(self.headers.get("Content-Length") or 0)
+            req_body = self.rfile.read(n).decode("utf-8", "replace")
+            hdr = self.headers.get("X-Custom-Hdr", "")
+            resp = json.dumps({"echo": req_body, "hdr": hdr}).encode()
+            self.send_response(201)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(resp)))
+            self.end_headers()
+            self.wfile.write(resp)
+
+    srv = http.server.HTTPServer(("127.0.0.1", 0), _Handler)
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    base = f"http://127.0.0.1:{srv.server_address[1]}"
+    try:
+        tools = ToolExecutor(ws, network_mode="open")
+        fetched = tools.dispatch("web_fetch", {"url": f"{base}/redir"})
+        assert fetched["ok"] and fetched["output"] == "Target"
+
+        raw_fetched = tools.dispatch("web_fetch", {"url": f"{base}/target", "raw": True})
+        assert raw_fetched["ok"] and "HTTP 200" in raw_fetched["output"]
+        assert "X-Probe: aegis-ok" in raw_fetched["output"]
+        assert "<script>evil()</script>" in raw_fetched["output"]
+
+        r302 = tools.dispatch("http_request", {"url": f"{base}/redir"})
+        assert r302["ok"] and "HTTP 302" in r302["output"] and "/target" in r302["output"]
+
+        r302_follow = tools.dispatch(
+            "http_request", {"url": f"{base}/redir", "follow_redirects": True})
+        assert r302_follow["ok"] and "HTTP 200" in r302_follow["output"]
+
+        r403 = tools.dispatch("http_request", {"url": f"{base}/forbidden"})
+        assert r403["ok"] and "HTTP 403" in r403["output"] and "denied page" in r403["output"]
+
+        rpost = tools.dispatch("http_request", {
+            "url": f"{base}/submit", "method": "POST",
+            "headers": {"X-Custom-Hdr": "probe-1"}, "body": '{"k":1}'})
+        assert rpost["ok"] and "HTTP 201" in rpost["output"]
+        assert '"hdr": "probe-1"' in rpost["output"]
+
+        # Optional allowlist still works if set
+        scoped = ToolExecutor(ws, network_mode="open",
+                              web_fetch_allowlist=["example.com"])
+        blocked = scoped.dispatch("http_request", {"url": f"{base}/target"})
+        assert not blocked["ok"] and "web_fetch_allowlist" in blocked["output"]
+
+        # Restricted mode blocks approval-less calls, plain HTTP, and loopback
+        restricted = ToolExecutor(ws, network_mode="restricted",
+                                  allow_web_fetch=False)
+        assert not restricted.dispatch(
+            "http_request", {"url": f"{base}/target"})["ok"]
+        restricted_ok = ToolExecutor(ws, network_mode="restricted",
+                                     allow_web_fetch=True)
+        assert not restricted_ok.dispatch(
+            "http_request", {"url": f"{base}/target"})["ok"]
+        assert not restricted_ok.dispatch(
+            "http_request", {"url": "https://127.0.0.1/admin"})["ok"]
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_agent_open_network_vs_restricted_and_plan_mode(ws, session_dir, scripted):
+    # Open mode in approve-writes does NOT ask approval for web_fetch/http_request
+    approvals_open = []
+    p_open = scripted(script=[
+        ("recon", [("web_fetch", {"url": "http://127.0.0.1:9/nope"}),
+                   ("http_request", {"url": "http://127.0.0.1:9/nope", "method": "GET"})]),
+    ])
+    a_open = AgentRunner(p_open, ws, mode="approve-writes",
+                         network_mode="open",
+                         approval_callback=lambda r: approvals_open.append(r) or False,
+                         session_dir=session_dir)
+    res = a_open.run("recon")
+    assert res["status"] == "done" and approvals_open == []
+
+    # Open mode in plan mode allows GET http_request/web_fetch, refuses POST http_request
+    p_plan = scripted(script=[
+        ("plan", [("http_request", {"url": "http://127.0.0.1:9/get", "method": "GET"}),
+                  ("http_request", {"url": "http://127.0.0.1:9/post", "method": "POST"})]),
+    ])
+    a_plan = AgentRunner(p_plan, ws, mode="plan", network_mode="open",
+                         session_dir=session_dir)
+    a_plan.run("plan recon")
+    tool_events = [e for e in a_plan.events if e["type"] == "tool_result"]
+    assert tool_events[0].get("error") != "plan_mode"
+    assert tool_events[1].get("error") == "plan_mode"
+
+    # Restricted mode gates web_fetch/http_request behind approval
+    approvals_rest = []
+    p_rest = scripted(script=[
+        ("probe", [("http_request", {"url": "https://example.com/"})]),
+    ])
+    a_rest = AgentRunner(p_rest, ws, mode="approve-writes",
+                         network_mode="restricted",
+                         approval_callback=lambda r: approvals_rest.append(r) or False,
+                         session_dir=session_dir)
+    a_rest.run("restricted")
+    assert len(approvals_rest) == 1 and approvals_rest[0]["tool"] == "http_request"
     assert "task_id:taskId,checkpoint_id:cp" in INDEX_HTML
     assert "confirm:true,sessions:true,audit:true,ledger:true" in INDEX_HTML
     assert "if(node.entries) return normaliseTree(node.entries,path);" in INDEX_HTML

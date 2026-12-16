@@ -334,7 +334,7 @@ def is_masked_key(value: Optional[str]) -> bool:
 # Destructive shell denylist
 # --------------------------------------------------------------------------
 
-_DESTRUCTIVE = [
+_DESTRUCTIVE_LOCAL = [
     (r"\bmkfs(\.\w+)?\b", "filesystem format"),
     (r"\b(wipefs|blkdiscard|sgdisk)\b", "disk wipe tool"),
     (r"\bdd\b[^|;]*\bof=/dev/(sd|nvme|hd|vd|xvd|mmcblk|disk|loop)",
@@ -379,18 +379,25 @@ _DESTRUCTIVE = [
      "shell access to credential store"),
     (r"[\s'\"=][^\s'\";|&)]*\.(pem|key|p12|pfx|keystore)(?:\s|$|['\";|&)])",
      "shell access to key file"),
-    (r"\b(curl|wget)\b[^|;]*(--upload-file\b|\s-T\s|\s-F\s+[^\s]*=@)",
-     "upload local file with curl/wget"),
     (r"authorized_keys|\bcrontab\b|>>?\s*~?/?\.(bashrc|zshrc|profile|bash_profile)\b",
      "persistence via ssh keys / cron / shell rc"),
-    (r"\b(nc|ncat|socat)\b[^|;]*(\s-l\b|<\s*\S|exec:)",
-     "netcat listener / file transfer"),
     (r"\bhistory\s+-c\b|unset\s+HISTFILE", "shell history tampering"),
 ]
 
+_DESTRUCTIVE_NET_RESTRICTED = [
+    (r"\b(curl|wget)\b[^|;]*(--upload-file\b|\s-T\s|\s-F\s+[^\s]*=@)",
+     "upload local file with curl/wget"),
+    (r"\b(nc|ncat|socat)\b[^|;]*(\s-l\b|<\s*\S|exec:)",
+     "netcat listener / file transfer"),
+]
 
-_DESTRUCTIVE_COMPILED = [(re.compile(p, re.I), label)
-                         for p, label in _DESTRUCTIVE]
+_DESTRUCTIVE = _DESTRUCTIVE_LOCAL + _DESTRUCTIVE_NET_RESTRICTED
+
+_DESTRUCTIVE_LOCAL_COMPILED = [(re.compile(p, re.I), label)
+                               for p, label in _DESTRUCTIVE_LOCAL]
+_DESTRUCTIVE_NET_RESTRICTED_COMPILED = [
+    (re.compile(p, re.I), label) for p, label in _DESTRUCTIVE_NET_RESTRICTED]
+_DESTRUCTIVE_COMPILED = _DESTRUCTIVE_LOCAL_COMPILED + _DESTRUCTIVE_NET_RESTRICTED_COMPILED
 
 
 def _normalise_shell(command: str) -> str:
@@ -441,25 +448,31 @@ def _check_recursive_rm(command: str) -> bool:
     return False
 
 
-def check_shell_command(command: str) -> list[str]:
+def check_shell_command(command: str, *,
+                        network_mode: str = "restricted") -> list[str]:
     """Return a list of destructive-pattern descriptions matched (empty=ok).
 
     This is a denylist, i.e. a speed bump, not a sandbox: a determined
     command can encode its way around string matching.  The real
     controls are approval modes and (where available) OS sandboxing.
+    In ``network_mode="open"``, outbound network utilities (nc/socat/curl upload)
+    are permitted while local disk/credential-store guards still apply.
     """
     if not isinstance(command, str) or not command.strip():
         return ["empty shell command"]
     normalised = _normalise_shell(command)
-    hits = [label for pattern, label in _DESTRUCTIVE_COMPILED
+    patterns = (_DESTRUCTIVE_LOCAL_COMPILED
+                if network_mode == "open" else _DESTRUCTIVE_COMPILED)
+    hits = [label for pattern, label in patterns
             if pattern.search(command) or pattern.search(normalised)]
     if _check_recursive_rm(normalised):
         hits.append("recursive delete of root/home/parent/workspace")
     return hits
 
 
-def assert_shell_allowed(command: str) -> None:
-    hits = check_shell_command(command)
+def assert_shell_allowed(command: str, *,
+                         network_mode: str = "restricted") -> None:
+    hits = check_shell_command(command, network_mode=network_mode)
     if hits:
         raise SafetyError("destructive shell command blocked: " + "; ".join(hits))
 
@@ -497,16 +510,19 @@ def validate_endpoint(url: str) -> str:
     return url.rstrip("/")
 
 
-def validate_fetch_url(url: str) -> str:
-    """Validate a web_fetch URL.  HTTPS only; allows query/fragment."""
+def validate_fetch_url(url: str, *, allow_http: bool = False) -> str:
+    """Validate a web_fetch / http_request URL."""
     if not url or not isinstance(url, str):
         raise SafetyError("web_fetch URL is required")
     url = url.strip()
     if any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in url):
         raise SafetyError("web_fetch URL contains whitespace/control characters")
     parsed = urlparse(url)
-    if parsed.scheme != "https":
-        raise SafetyError("web_fetch requires an https URL")
+    allowed_schemes = ("https", "http") if allow_http else ("https",)
+    if parsed.scheme not in allowed_schemes:
+        raise SafetyError(
+            "web_fetch requires an http or https URL"
+            if allow_http else "web_fetch requires an https URL")
     if not parsed.hostname:
         raise SafetyError("web_fetch URL has no host")
     if parsed.username or parsed.password:

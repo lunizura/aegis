@@ -18,6 +18,7 @@ follow [Semantic Versioning](https://semver.org/).
 - Blocked nested-paren/alternation ReDoS bypasses in `search_code`, Windows `del /f /s /q`, `.ssh/.env.example`, and `.config/gh`/`gcloud`/`.jks`/`.tfvars`/`.vault-token`.
 
 ### Added & Fixed
+- Added `network_mode` (`"open"` default for cybersecurity/web testing, `"restricted"` option for strict HTTPS-only public-IP pinning + approval gating), enabled `sandbox_network: true` by default, added full-featured `http_request` tool (custom method/headers/body/redirects/TLS options), enhanced `web_fetch` with `raw` and `verify_tls`, and exposed `--network-mode` / `--no-sandbox-network` in CLI and Settings UI.
 - Fixed live UI ↔ backend mismatches in `static/index.html` (initial workspace, `/api/checkpoints?task_id=`, `/api/undo`, `/api/wipe`, `/api/files` `entries`, `/api/audit` `events`, usage/spend meter, `tool_call.arguments`, plan parsing, warning strips, follow-up SSE resume, diff viewer, Unix-second timestamps, real canary probe button, settings preservation).
 - Fixed Windows `\r\r\n` file corruption in `ToolExecutor._atomic_write`, Windows process-tree kill, and Windows CI portability.
 - Added task cancellation (`POST /api/tasks/<id>/cancel`, UI Stop button), `DELETE /api/tasks/<id>`, `GET /api/audit/verify`, diff-preview approval cards, `max_tokens` budget capping, stuck-loop breaker, mid-task model-drift detection, persisted session reload on startup, `read_file` line ranges, `glob_files`, `delete_file`, CLI `canary`/`audit`/`config set`/`--whitelist`, and `pyproject.toml` static asset packaging.
