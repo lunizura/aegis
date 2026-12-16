@@ -62,9 +62,20 @@ def _make_event_printer():
             out = _term_safe(event.get("output") or "").strip().splitlines()
             print(f"[result:{mark}] {out[0][:200] if out else ''}")
         elif type_ == "usage":
+            usage = event.get("usage") or {}
             spend = event.get("spend") or {}
-            print(f"[usage] {spend.get('total_tokens', 0)} tokens, "
-                  f"${spend.get('cost_usd', 0):.4f}")
+            ctx = event.get("context") or {}
+            tin = int(usage.get("prompt_tokens") or 0)
+            tout = int(usage.get("completion_tokens") or 0)
+            ttot = int(usage.get("total_tokens") or (tin + tout))
+            prefix = "\n" if state["streamed"] else ""
+            state["streamed"] = False
+            ctx_note = ""
+            if ctx.get("fraction_used") is not None:
+                ctx_note = f" | ctx {ctx['fraction_used'] * 100:.0f}%"
+            print(f"{prefix}[tokens] {ttot} tok ({tin} in / {tout} out) "
+                  f"| session {spend.get('total_tokens', 0)} tok "
+                  f"${spend.get('cost_usd', 0):.4f}{ctx_note}")
         elif type_ == "compaction":
             print(f"\n[compaction:{event.get('method')}] "
                   f"{event.get('before_tokens')} -> {event.get('after_tokens')} "

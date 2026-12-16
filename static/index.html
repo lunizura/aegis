@@ -292,6 +292,15 @@ select.input{appearance:none;background-image:url("data:image/svg+xml,%3Csvg xml
   background:var(--panel3);border:1px solid var(--border);border-radius:4px 13px 13px 13px;
   padding:10px 14px;display:inline-block;max-width:100%;
 }
+.msg-usage{
+  display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-top:6px;
+  font-family:var(--mono);font-size:11px;color:var(--faint);
+}
+.msg-usage .tok-chip{
+  display:inline-flex;align-items:center;gap:4px;padding:1px 7px;border-radius:999px;
+  background:var(--panel);border:1px solid var(--border);color:var(--muted);
+}
+.msg-usage b{color:var(--text2);font-weight:600}
 .cursor-blink{display:inline-block;width:8px;height:15px;background:var(--accent3);vertical-align:-2px;margin-left:2px;border-radius:2px;animation:blink 1s steps(1) infinite}
 @keyframes blink{50%{opacity:0}}
 .thinking{display:flex;gap:5px;padding:6px 0}
@@ -406,6 +415,12 @@ pre.code.wrap{white-space:pre-wrap;word-break:break-word}
 .composer-bar{display:flex;align-items:center;gap:8px;padding:7px 10px 10px}
 .composer-bar .ctx{font-size:11px;color:var(--faint);font-family:var(--mono);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .composer-bar .spacer{flex:1}
+.composer-tokens{
+  font-family:var(--mono);font-size:11px;color:var(--muted);padding:2px 9px;border-radius:999px;
+  background:var(--inset);border:1px solid var(--border);white-space:nowrap;
+}
+.composer-tokens.warn{color:#ffd97a;border-color:rgba(210,153,34,.5);background:var(--amber-bg)}
+.composer-tokens.over{color:#ff9d97;border-color:rgba(248,81,73,.5);background:var(--red-bg)}
 .send-btn{
   width:36px;height:36px;border-radius:11px;border:0;background:var(--grad);color:#fff;
   display:grid;place-items:center;font-size:16px;box-shadow:0 4px 16px rgba(99,102,241,.45);transition:.15s;flex:0 0 36px;
@@ -777,6 +792,7 @@ pre.code.wrap{white-space:pre-wrap;word-break:break-word}
         <textarea id="composer" rows="2" placeholder="Ask the agent to build, fix, or explain something in this workspace…" aria-label="Message the agent"></textarea>
         <div class="composer-bar">
           <span class="ctx" id="composer-ctx">approve writes · gpt-5.2</span>
+          <span class="composer-tokens" id="composer-tokens" title="Tokens &amp; spend used in this chat">0 tok · $0.00</span>
           <span class="spacer"></span>
           <span class="ctx" id="composer-chars"></span>
           <button class="send-btn" id="btn-send" title="Send (Ctrl+Enter)" aria-label="Send">↑</button>
@@ -996,7 +1012,7 @@ const state = {
   mode:"approve-writes",
   tasks:[], activeId:null, events:{},        // events[taskId] = [event,...]
   eventCursor:{}, streamControllers:{},
-  usage:{in:0,out:0,cost:0}, ledgerUsage:null,
+  usage:{in:0,out:0,cost:0}, ledgerUsage:null, context:null, taskUsage:{},
   files:null, openFile:null, fileContent:"", fileView:"code", openTabs:[],
   artifacts:[], audit:[], terminal:[], checkpoints:[],
   evals:{cases:[],report:null,running:false},
@@ -1181,12 +1197,16 @@ async function refreshSandboxBadge(){
 function renderSpend(){
   const {in:tin,out:tout,cost}=state.usage;
   const cap=Number(state.config.cap_usd)||0;
+  const tokCap=Number(state.config.cap_tokens)||0;
+  const totalTok=tin+tout;
   const pct=cap>0?Math.min(100,(cost/cap)*100):0;
+  const tokPct=tokCap>0?Math.min(100,(totalTok/tokCap)*100):0;
+  const maxPct=Math.max(pct,tokPct);
   $("#spend-cost").textContent=fmtUSD(cost);
   $("#spend-cap").textContent=cap>0?"of "+fmtUSD(cap)+" cap":"no cap set";
   const led=state.ledgerUsage;
   const ledTxt=led&&led.today?(" · today "+fmtUSD(led.today.cost_usd||0)):"";
-  $("#spend-tokens").textContent=fmtNum(tin+tout)+" tokens · "+fmtNum(tin)+" in / "+fmtNum(tout)+" out"+ledTxt;
+  $("#spend-tokens").textContent=fmtNum(totalTok)+" tokens · "+fmtNum(tin)+" in / "+fmtNum(tout)+" out"+ledTxt;
   const bar=$("#spend-bar");
   bar.style.width=pct+"%";
   bar.className="meter-fill"+(pct>=100?" over":pct>=80?" warn":"");
@@ -1195,8 +1215,20 @@ function renderSpend(){
   if(pct>=100){warn.className="spend-warn show over";warn.textContent="⛔ Spend cap reached — the agent is hard-stopped. Raise the cap in Settings to continue.";}
   else if(pct>=80){warn.className="spend-warn show";warn.textContent="⚠ "+pct.toFixed(0)+"% of your spend cap used. The agent stops automatically at "+fmtUSD(cap)+".";}
   else warn.className="spend-warn";
+  const cTok=$("#composer-tokens");
+  if(cTok){
+    let ctxTxt="";
+    if(state.context&&state.context.max_tokens){
+      const est=Number(state.context.estimated_tokens)||0;
+      const cmax=Number(state.context.max_tokens)||0;
+      const cpct=cmax>0?Math.round((est/cmax)*100):0;
+      ctxTxt=" · ctx "+cpct+"%";
+    }
+    cTok.textContent=fmtNum(totalTok)+" tok ("+fmtNum(tin)+" in / "+fmtNum(tout)+" out) · "+fmtUSD(cost)+ctxTxt;
+    cTok.className="composer-tokens"+(maxPct>=100?" over":maxPct>=80?" warn":"");
+  }
 }
-function applyUsage(data){
+function applyUsage(data,taskId){
   if(!data||typeof data!=="object") return;
   const src=(data.spend&&typeof data.spend==="object")?data.spend
            :(data.usage&&typeof data.usage==="object")?data.usage:data;
@@ -1211,6 +1243,9 @@ function applyUsage(data){
   else state.usage.cost=(state.usage.in/1e6)*(Number(state.config.rate_in)||0)
                         +(state.usage.out/1e6)*(Number(state.config.rate_out)||0);
   if(src.ledger&&typeof src.ledger==="object") state.ledgerUsage=src.ledger;
+  if(data.context&&typeof data.context==="object") state.context=data.context;
+  const tid=taskId||state.activeId;
+  if(tid) state.taskUsage[tid]={usage:Object.assign({},state.usage),context:state.context};
   renderSpend();
 }
 
@@ -1258,7 +1293,22 @@ function setTaskStatus(id,status){
 }
 function selectTask(id){
   state.activeId=id; state.newTaskPending=false;
-  renderTasks(); renderChatHead(); renderStream(); renderTimeline(); renderArtifacts();
+  const cached=state.taskUsage[id];
+  const t=taskById(id);
+  if(cached){
+    state.usage=Object.assign({},cached.usage);
+    state.context=cached.context||null;
+  }else if(t&&t.spend&&typeof t.spend==="object"){
+    state.usage={
+      in:Number(pick(t.spend,"prompt_tokens","input_tokens","in"))||0,
+      out:Number(pick(t.spend,"completion_tokens","output_tokens","out"))||0,
+      cost:Number(pick(t.spend,"cost_usd","cost"))||0,
+    };
+    state.context=(t.result&&t.result.context)||null;
+  }else{
+    state.usage={in:0,out:0,cost:0}; state.context=null;
+  }
+  renderTasks(); renderChatHead(); renderStream(); renderTimeline(); renderArtifacts(); renderSpend();
   if(state.online&&!(state.events[id]&&state.events[id].length)){
     streamEvents(id,0).catch(()=>{});
   }
@@ -1266,7 +1316,8 @@ function selectTask(id){
 }
 function newTask(){
   state.activeId=null; state.newTaskPending=true;
-  renderTasks(); renderChatHead(); renderStream(); renderTimeline();
+  state.usage={in:0,out:0,cost:0}; state.context=null;
+  renderTasks(); renderChatHead(); renderStream(); renderTimeline(); renderSpend();
   const c=$("#composer"); c.value=""; c.focus();
 }
 
@@ -1314,12 +1365,37 @@ function renderTimeline(){
       +'</span><span class="step-label">'+safe(s.title)+"</span></span>";
   }).join("");
 }
-function msgHTML(role,text,when,streaming){
+function usageFooterHTML(raw){
+  raw=(raw&&typeof raw==="object")?raw:{};
+  const d=(raw.usage&&typeof raw.usage==="object")?raw.usage:raw;
+  const sp=(raw.spend&&typeof raw.spend==="object")?raw.spend:raw;
+  const tin=Number(pick(d,"input_tokens","prompt_tokens","tokens_in","in"))||0;
+  const tout=Number(pick(d,"output_tokens","completion_tokens","tokens_out","out"))||0;
+  const tot=Number(pick(d,"total_tokens","tokens"))||(tin+tout);
+  const sessCost=Number(pick(sp,"cost_usd","cost","estimated_cost_usd","usd"))||0;
+  const callCost=raw.call_cost_usd!==undefined?Number(raw.call_cost_usd):null;
+  const model=raw.model||sp.call_model||"";
+  const ctx=raw.context&&typeof raw.context==="object"?raw.context:null;
+  const ctxPct=(ctx&&ctx.max_tokens)?Math.round(((Number(ctx.estimated_tokens)||0)/Number(ctx.max_tokens))*100):null;
+  const chips=[
+    '<span class="tok-chip">◈ <b>'+fmtNum(tot)+' tok</b> ('+fmtNum(tin)+' in / '+fmtNum(tout)+' out)</span>',
+    '<span class="tok-chip">'+(callCost!==null&&Number.isFinite(callCost)
+      ?(fmtUSD(callCost)+" · total <b>"+fmtUSD(sessCost)+"</b>")
+      :("session <b>"+fmtUSD(sessCost)+"</b>"))+"</span>",
+  ];
+  if(ctxPct!==null&&Number.isFinite(ctxPct))
+    chips.push('<span class="tok-chip">ctx '+ctxPct+"%</span>");
+  if(model) chips.push('<span class="tok-chip">'+safe(model)+"</span>");
+  return chips.join("");
+}
+function msgHTML(role,text,when,streaming,usage){
   const who=role==="user"?"You":"Aegis";
+  const uHtml=(role==="agent"&&usage&&!streaming)
+    ? '<div class="msg-usage">'+usageFooterHTML(usage)+"</div>" : "";
   return '<div class="msg '+role+'"><div class="avatar '+role+'">'+(role==="user"?"🧑":"🛡")+'</div>'
     +'<div class="msg-body"><div class="msg-who">'+who
     +(when?'<span class="when">'+esc(fmtTime(when))+"</span>":"")+"</div>"
-    +'<div class="msg-text">'+mdLite(text)+(streaming?'<span class="cursor-blink"></span>':"")+"</div></div></div>";
+    +'<div class="msg-text">'+mdLite(text)+(streaming?'<span class="cursor-blink"></span>':"")+"</div>"+uHtml+"</div></div>";
 }
 function toolCardHTML(ev,idx){
   const d=ev.data||{}, name=d.name||d.tool||"tool";
@@ -1398,7 +1474,7 @@ function renderStream(keepScroll){
   inner.innerHTML=evs.map((ev,idx)=>{
     switch(ev.type){
       case "user":  return msgHTML("user",ev.data.text||ev.data,ev.at,false);
-      case "token": return msgHTML("agent",ev.data.text||"",ev.at,!!ev.streaming);
+      case "token": return msgHTML("agent",ev.data.text||"",ev.at,!!ev.streaming,ev.usage);
       case "thinking": return '<div class="msg agent"><div class="avatar agent">🛡</div><div class="msg-body"><div class="thinking"><span></span><span></span><span></span></div></div></div>';
       case "tool_call": return toolCardHTML(ev,idx);
       case "plan": return planCardHTML(ev);
@@ -1408,18 +1484,8 @@ function renderStream(keepScroll){
         return '<div class="strip '+(isWarn?"usage":"error")+'">'+(isWarn?"⚠ ":"⛔ ")+'<span><b>'+(isWarn?"Warning:":"Error:")+'</b> '+safe(ev.data.message||ev.data)+"</span></div>";
       }
       case "done": return '<div class="strip done">✅ <span>'+safe(ev.data.summary||ev.data.message||(ev.data.steps?"Task complete ("+ev.data.steps+" steps).":"Task complete."))+"</span></div>";
-      case "usage": {
-        const raw=ev.data||{};
-        const d=(raw.usage&&typeof raw.usage==="object")?raw.usage:raw;
-        const sp=(raw.spend&&typeof raw.spend==="object")?raw.spend:raw;
-        const tin=pick(d,"input_tokens","prompt_tokens","tokens_in","in")||0;
-        const tout=pick(d,"output_tokens","completion_tokens","tokens_out","out")||0;
-        const tot=pick(d,"total_tokens","tokens")||(tin+tout);
-        const cost=pick(sp,"cost_usd","cost","estimated_cost_usd","usd")||0;
-        return '<div class="strip usage">◈ usage&nbsp; <b>'+fmtNum(tot)
-          +" tokens</b>&nbsp;·&nbsp;"+fmtNum(tin)+" in / "
-          +fmtNum(tout)+" out&nbsp;·&nbsp;session total <b>"+fmtUSD(cost)+"</b></div>";
-      }
+      case "usage":
+        return '<div class="strip usage"><div class="msg-usage" style="margin-top:0">'+usageFooterHTML(ev.data)+"</div></div>";
       case "status": return ev.data&&ev.data.message
         ? '<div class="strip usage">◌ '+safe(ev.data.message)+"</div>" : "";
       default: return "";
@@ -1496,12 +1562,22 @@ function handleEvent(taskId,type,data){
       pushEvent(taskId,{type:"plan",data,at:Date.now()});
       if(String(taskId)===String(state.activeId)) renderTimeline();
       break;
-    case "usage":
-      applyUsage(data);
-      pushEvent(taskId,{type:"usage",data,at:Date.now()});
+    case "usage": {
+      finishStreaming(taskId);
+      applyUsage(data,taskId);
+      const prev=evs.length?evs[evs.length-1]:null;
+      if(prev&&prev.type==="token"&&!prev.usage){
+        prev.usage=data;
+        if(String(taskId)===String(state.activeId))
+          scheduleRender("stream",()=>renderStream());
+      }else{
+        pushEvent(taskId,{type:"usage",data,at:Date.now()});
+      }
       break;
+    }
     case "done":
       finishStreaming(taskId);
+      if(data.spend||data.context) applyUsage(data,taskId);
       pushEvent(taskId,{type:"done",data,at:Date.now()});
       setTaskStatus(taskId,"done");
       addAudit("sys","Task finished"+(data.summary?": "+data.summary:""));
@@ -2050,8 +2126,9 @@ function loadDemoState(){
       args:{command:"pytest -q"}}},
     {type:"tool_call",id:"d7",open:true,data:{name:"run_shell",args:{command:"pytest -q"}},
      result:"......  [100%]\n6 passed in 0.42s"},
-    {type:"token",at:now-5*60000,data:{text:"All green. **Rate limiting is live**: 20 req/s per API key, burst 40, `429` with `Retry-After` when the bucket empties. The walkthrough and diff are in **Artifacts**; the limiter is open in the editor. Note the store is in-memory — swap it for Redis before running multiple replicas."}},
-    {type:"usage",data:{input_tokens:48210,output_tokens:9140,total_tokens:57350,cost_usd:0.1517}},
+    {type:"token",at:now-5*60000,
+     data:{text:"All green. **Rate limiting is live**: 20 req/s per API key, burst 40, `429` with `Retry-After` when the bucket empties. The walkthrough and diff are in **Artifacts**; the limiter is open in the editor. Note the store is in-memory — swap it for Redis before running multiple replicas."},
+     usage:{usage:{input_tokens:48210,output_tokens:9140,total_tokens:57350},spend:{cost_usd:0.1517},call_cost_usd:0.1517,model:"gpt-5.2",context:{estimated_tokens:57350,max_tokens:120000}}},
     {type:"done",at:now-4*60000,data:{summary:"Task complete in 10m 12s · 3 files changed · 6 tests passing · checkpoint cp-7f3a available for Undo."}},
   ];
   state.events["demo-2"]=[
@@ -2074,6 +2151,8 @@ function loadDemoState(){
   ];
   state.activeId="demo-1"; state.newTaskPending=false;
   state.usage={in:412380,out:68920,cost:3.12};
+  state.context={estimated_tokens:57350,max_tokens:120000};
+  state.taskUsage["demo-1"]={usage:Object.assign({},state.usage),context:state.context};
   state.files=normaliseTree([
     {name:"src",type:"dir",children:[
       {name:"gateway.py",path:"src/gateway.py",type:"file",modified:true},
@@ -2184,7 +2263,9 @@ function runOfflineDemo(prompt){
 function autoGrow(){
   const c=$("#composer");
   c.style.height="auto"; c.style.height=Math.min(c.scrollHeight,190)+"px";
-  $("#composer-chars").textContent=c.value.length?c.value.length+" chars":"";
+  $("#composer-chars").textContent=c.value.length
+    ? (c.value.length+" chars · ~"+Math.ceil(c.value.length/4)+" tok")
+    : "";
 }
 async function sendMessage(){
   const c=$("#composer"), text=c.value.trim();

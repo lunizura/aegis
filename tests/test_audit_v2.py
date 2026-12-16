@@ -479,6 +479,18 @@ def test_frontend_backend_contract_markers():
     assert "c0.workspace" in INDEX_HTML
     assert "/api/checkpoints?task_id=" in INDEX_HTML
     assert 'id="s-network-mode"' in INDEX_HTML
+    assert "task_id:taskId,checkpoint_id:cp" in INDEX_HTML
+    assert "confirm:true,sessions:true,audit:true,ledger:true" in INDEX_HTML
+    assert "if(node.entries) return normaliseTree(node.entries,path);" in INDEX_HTML
+    assert '["events","entries","audit","log","items"]' in INDEX_HTML
+    assert "/api/audit/verify" in INDEX_HTML
+    assert "/api/canary" in INDEX_HTML
+    assert "/cancel" in INDEX_HTML
+    assert "/api/diff?path=" in INDEX_HTML
+    assert "state.rawConfig" in INDEX_HTML
+    assert ".msg-usage" in INDEX_HTML
+    assert 'id="composer-tokens"' in INDEX_HTML
+    assert "usageFooterHTML" in INDEX_HTML
 
 
 # ------------------------------------------------ open network mode (sec/web)
@@ -643,12 +655,20 @@ def test_agent_open_network_vs_restricted_and_plan_mode(ws, session_dir, scripte
                          session_dir=session_dir)
     a_rest.run("restricted")
     assert len(approvals_rest) == 1 and approvals_rest[0]["tool"] == "http_request"
-    assert "task_id:taskId,checkpoint_id:cp" in INDEX_HTML
-    assert "confirm:true,sessions:true,audit:true,ledger:true" in INDEX_HTML
-    assert "if(node.entries) return normaliseTree(node.entries,path);" in INDEX_HTML
-    assert '["events","entries","audit","log","items"]' in INDEX_HTML
-    assert "/api/audit/verify" in INDEX_HTML
-    assert "/api/canary" in INDEX_HTML
-    assert "/cancel" in INDEX_HTML
-    assert "/api/diff?path=" in INDEX_HTML
-    assert "state.rawConfig" in INDEX_HTML
+
+
+def test_agent_usage_event_carries_model_cost_and_context(ws, session_dir, scripted):
+    provider = scripted(usage={"prompt_tokens": 500, "completion_tokens": 100,
+                               "total_tokens": 600})
+    provider.input_rate = 2.0
+    provider.output_rate = 10.0
+    agent = AgentRunner(provider, ws, mode="full-auto", session_dir=session_dir)
+    res = agent.run("hi")
+    assert res["status"] == "done"
+    usage_evs = [e for e in agent.events if e["type"] == "usage"]
+    assert len(usage_evs) == 1
+    ev = usage_evs[0]
+    assert ev["model"] == provider.model
+    assert ev["call_cost_usd"] == pytest.approx(0.002)
+    assert isinstance(ev["context"], dict) and "max_tokens" in ev["context"]
+    assert "estimated_tokens" in ev["context"] and "fraction_used" in ev["context"]

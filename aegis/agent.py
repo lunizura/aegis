@@ -264,6 +264,20 @@ class AgentRunner:
         output_rate = output_rate if output_rate is not None \
             else getattr(self.provider, "output_rate", 0)
         usage = self.spend.add(result.usage, input_rate, output_rate)
+        call_usage = getattr(result, "usage", None) or {}
+        p_tok = self.spend._safe_count(call_usage.get("prompt_tokens"))
+        c_tok = self.spend._safe_count(call_usage.get("completion_tokens"))
+        if not p_tok and not c_tok:
+            p_tok = self.spend._safe_count(call_usage.get("total_tokens"))
+        call_cost = (
+            p_tok * self.spend._safe_rate(input_rate)
+            + c_tok * self.spend._safe_rate(output_rate)
+        ) / 1_000_000
+        model_name = (getattr(result, "model_used", None)
+                      or getattr(result, "raw_model", None)
+                      or getattr(self.provider, "model", None))
+        usage["call_cost_usd"] = call_cost
+        usage["call_model"] = model_name
         ledger = getattr(self, "ledger", None)
         if ledger is not None:
             recorded = ledger.record(
@@ -311,7 +325,10 @@ class AgentRunner:
              {"role": "user", "content": prompt}],
             tools=None, stream=False, purpose="compaction")
         usage = self._record_usage(result)
-        self.emit("usage", usage=result.usage, spend=usage)
+        self.emit("usage", usage=result.usage, spend=usage,
+                  model=usage.get("call_model"),
+                  call_cost_usd=usage.get("call_cost_usd", 0.0),
+                  context=self.context_snapshot())
         return result.content or ""
 
     def _maybe_compact(self) -> None:
@@ -727,7 +744,10 @@ class AgentRunner:
                 if self._cancel_event.is_set():
                     raise TaskCancelled("task cancelled")
                 usage = self._record_usage(result)
-                self.emit("usage", usage=result.usage, spend=usage)
+                self.emit("usage", usage=result.usage, spend=usage,
+                          model=usage.get("call_model"),
+                          call_cost_usd=usage.get("call_cost_usd", 0.0),
+                          context=self.context_snapshot())
                 if usage.get("warning"):
                     self.emit("error", level="warning",
                               message=usage["warning"])
