@@ -117,6 +117,19 @@ def cmd_serve(args) -> int:
     return 0
 
 
+def cmd_desktop(args) -> int:
+    from .desktop import launch_desktop
+    return launch_desktop(
+        workspace=args.workspace,
+        config_path=args.config,
+        static_dir=args.static_dir,
+        private=not bool(getattr(args, "persist", False)),
+        width=args.width,
+        height=args.height,
+        debug=bool(getattr(args, "debug", False)),
+    )
+
+
 def cmd_run(args) -> int:
     from .agent import AgentRunner
     from .ledger import SpendLedger
@@ -389,6 +402,32 @@ def cmd_config(args) -> int:
         saved = save_config(cfg, args.config)
         print(json.dumps(mask_config(saved), indent=2))
         return 0
+    if action == "set-prompt":
+        cfg = load_config(args.config)
+        pid = (getattr(args, "preset", None) or cfg.get("preset") or "general").strip().lower()
+        if pid not in PRESET_IDS:
+            print(f"unknown preset: {pid}", file=sys.stderr)
+            return 2
+        overrides = dict(cfg.get("preset_prompts") or {})
+        if getattr(args, "reset", False):
+            overrides.pop(pid, None)
+        else:
+            prompt_text = getattr(args, "prompt", None)
+            prompt_file = getattr(args, "prompt_file", None)
+            if prompt_file:
+                from pathlib import Path
+                prompt_text = Path(prompt_file).read_text(encoding="utf-8")
+            if not isinstance(prompt_text, str) or not prompt_text.strip():
+                print("provide --prompt TEXT, --prompt-file PATH, or --reset",
+                      file=sys.stderr)
+                return 2
+            overrides[pid] = prompt_text.strip()[:16_000]
+        cfg["preset_prompts"] = overrides
+        saved = save_config(cfg, args.config)
+        print(json.dumps({"preset": pid,
+                          "preset_prompts": saved.get("preset_prompts", {})},
+                         indent=2))
+        return 0
     print(f"unknown config action: {action}", file=sys.stderr)
     return 2
 
@@ -417,6 +456,17 @@ def build_parser() -> argparse.ArgumentParser:
                    help="open the web UI automatically in your default browser")
     p.add_argument("--config", default=argparse.SUPPRESS)
     p.set_defaults(func=cmd_serve)
+
+    p = sub.add_parser("desktop", help="launch the native desktop app (private chat mode by default)")
+    p.add_argument("--workspace", default=".")
+    p.add_argument("--static-dir", default=None)
+    p.add_argument("--persist", action="store_true",
+                   help="persist chat sessions to disk instead of wiping on exit")
+    p.add_argument("--width", type=int, default=1280)
+    p.add_argument("--height", type=int, default=840)
+    p.add_argument("--debug", action="store_true")
+    p.add_argument("--config", default=argparse.SUPPRESS)
+    p.set_defaults(func=cmd_desktop)
 
     p = sub.add_parser("run", help="run one task in the terminal")
     p.add_argument("task")
@@ -496,9 +546,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_presets)
 
-    p = sub.add_parser("config", help="show / set-provider / set / wipe config")
+    p = sub.add_parser("config", help="show / set-provider / set / set-prompt / wipe config")
     p.add_argument("config_action", nargs="?",
-                   choices=["show", "set-provider", "set", "wipe"],
+                   choices=["show", "set-provider", "set", "set-prompt", "wipe"],
                    default="show")
     p.add_argument("--name", default="default")
     p.add_argument("--base-url", default="")
@@ -525,6 +575,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--global-max-cost-usd", type=float, default=None)
     p.add_argument("--no-key-prompt", action="store_true",
                    help="take the key only from $AEGIS_API_KEY")
+    p.add_argument("--prompt", default=None,
+                   help="custom system prompt text for set-prompt")
+    p.add_argument("--prompt-file", default=None,
+                   help="read custom system prompt from a file for set-prompt")
+    p.add_argument("--reset", action="store_true",
+                   help="reset preset system prompt back to default")
     p.add_argument("--yes", action="store_true", help="confirm wipe")
     p.add_argument("--all", action="store_true",
                    help="also wipe sessions, audit log, and spend ledger")

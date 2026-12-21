@@ -51,17 +51,20 @@ class AegisServer(ThreadingHTTPServer):
                  config_path=None, session_dir=None, audit_path=None,
                  ledger_path=None,
                  auth_token=None, manager=None,
-                 allow_any_workspace: bool = False):
+                 allow_any_workspace: bool = False,
+                 ephemeral: bool = False):
         super().__init__(address, handler)
         self.workspace = str(Path(workspace).expanduser().resolve())
         self.static_dir = Path(static_dir).expanduser().resolve() \
             if static_dir else None
         self.config_path = config_path
         self.allow_any_workspace = bool(allow_any_workspace)
+        self.ephemeral = bool(ephemeral)
         self.auth_token = auth_token or _secrets.token_urlsafe(24)
         self.manager = manager or TaskManager(
             config_path=config_path, session_dir=session_dir,
-            audit_path=audit_path, ledger_path=ledger_path)
+            audit_path=audit_path, ledger_path=ledger_path,
+            ephemeral=self.ephemeral)
         self.manager.load_persisted_sessions()
         self.session_dir = self.manager.session_dir
         # mtime-validated caches: static bodies (plain + gzipped) and
@@ -100,10 +103,15 @@ def make_server(port: int = 8765, workspace: str = ".", static_dir=None,
                 config_path=None, session_dir=None, audit_path=None,
                 ledger_path=None,
                 auth_token=None, manager=None,
-                allow_any_workspace: bool = False) -> AegisServer:
+                allow_any_workspace: bool = False,
+                ephemeral: bool = False) -> AegisServer:
     if static_dir is None:
-        # <repo>/static next to the aegis package, or installed data_files.
-        candidate = Path(__file__).resolve().parent.parent / "static"
+        # PyInstaller bundle, <repo>/static next to aegis, or installed data_files.
+        meipass = getattr(sys, "_MEIPASS", None)
+        candidate = (Path(meipass) / "static") if meipass \
+            else (Path(__file__).resolve().parent.parent / "static")
+        if not candidate.is_dir():
+            candidate = Path(__file__).resolve().parent.parent / "static"
         if not candidate.is_dir():
             installed = Path(sys.prefix) / "share" / "aegis" / "static"
             if installed.is_dir():
@@ -114,7 +122,8 @@ def make_server(port: int = 8765, workspace: str = ".", static_dir=None,
                        session_dir=session_dir, audit_path=audit_path,
                        ledger_path=ledger_path,
                        auth_token=auth_token, manager=manager,
-                       allow_any_workspace=allow_any_workspace)
+                       allow_any_workspace=allow_any_workspace,
+                       ephemeral=ephemeral)
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -471,8 +480,7 @@ class _Handler(BaseHTTPRequestHandler):
             # daily caps as agent tasks, checked before and recorded.
             ledger = SpendLedger.from_config(cfg, manager.ledger_path)
             ledger.check_before_call()
-            audit = AuditLog(manager.audit_path,
-                             extra_secrets=configured_secrets(cfg))
+            audit = manager.make_audit_log(configured_secrets(cfg))
             report = OpenAICompatibleProvider(
                 provider, audit=audit).canary_probe()
             ledger.record(

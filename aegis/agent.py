@@ -73,7 +73,8 @@ class AgentRunner:
                  web_fetch_allowlist: Optional[list] = None,
                  network_mode: str = "open",
                  preset: Optional[str] = None,
-                 system_prompt: Optional[str] = None):
+                 system_prompt: Optional[str] = None,
+                 ephemeral: bool = False):
         if mode not in MODES:
             raise SafetyError(f"unknown mode {mode!r}; expected one of {MODES}")
         if network_mode not in NETWORK_MODES:
@@ -95,6 +96,7 @@ class AgentRunner:
         # Cross-task global/daily spend ledger (None = demo / disabled).
         self.ledger = ledger
         self.audit = audit
+        self.ephemeral = bool(ephemeral)
         self.session_dir = Path(session_dir) if session_dir else default_session_dir()
         self.session_id = session_id or uuid.uuid4().hex[:12]
         if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", str(self.session_id)):
@@ -662,6 +664,8 @@ class AgentRunner:
         return redacted
 
     def _persist(self) -> None:
+        if self.ephemeral:
+            return
         try:
             if not self._persist_dir_ready:
                 existed = self.session_dir.exists()

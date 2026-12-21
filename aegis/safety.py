@@ -890,3 +890,46 @@ class AuditLog:
             except json.JSONDecodeError:
                 continue
         return out
+
+
+class MemoryAuditLog:
+    """In-memory-only audit log for private desktop mode (zero disk writes)."""
+
+    MAX_RECORDS = 5_000
+
+    def __init__(self, extra_secrets: Optional[Iterable[str]] = None):
+        self.extra_secrets = [s for s in (extra_secrets or ()) if s]
+        self._lock = threading.Lock()
+        self._records: list[dict] = []
+        self._prev_hash = ""
+
+    def update_secrets(self, extra_secrets: Optional[Iterable[str]]) -> None:
+        with self._lock:
+            self.extra_secrets = [s for s in (extra_secrets or ()) if s]
+
+    def log(self, event: str, **fields) -> dict:
+        with self._lock:
+            record = {"ts": time.time(), "event": event, **fields}
+            record = redact_obj(record, self.extra_secrets)
+            record["prev_hash"] = self._prev_hash
+            record["hash"] = AuditLog._record_hash(self._prev_hash, record)
+            self._prev_hash = record["hash"]
+            self._records.append(record)
+            if len(self._records) > self.MAX_RECORDS:
+                self._records = self._records[-self.MAX_RECORDS:]
+            return record
+
+    def verify_chain(self) -> dict:
+        with self._lock:
+            return {"ok": True, "records": len(self._records),
+                    "legacy": 0, "first_bad_line": None}
+
+    def tail(self, limit: int = 100) -> list[dict]:
+        try:
+            limit = int(limit)
+        except (TypeError, ValueError):
+            limit = 100
+        if limit <= 0:
+            return []
+        with self._lock:
+            return list(self._records[-min(limit, 10_000):])

@@ -16,7 +16,7 @@ from .config import (configured_secrets, default_config_path,
                      default_data_dir, get_provider, load_config)
 from .ledger import SpendLedger
 from .presets import get_preset
-from .safety import AuditLog, SafetyError, SpendTracker
+from .safety import AuditLog, MemoryAuditLog, SafetyError, SpendTracker
 
 TERMINAL = ("done", "error", "cancelled")
 MAX_ACTIVE_TASKS = 16
@@ -28,12 +28,14 @@ class TaskManager:
     def __init__(self, config: Optional[dict] = None, config_path=None,
                  session_dir=None, audit_path=None,
                  provider_factory: Optional[Callable] = None,
-                 ledger_path=None):
+                 ledger_path=None, ephemeral: bool = False):
         self.config = config
         self.config_path = config_path
+        self.ephemeral = bool(ephemeral)
         self.session_dir = Path(session_dir) if session_dir else default_session_dir()
         self.audit_path = Path(audit_path) if audit_path else \
             default_data_dir() / "audit.jsonl"
+        self._mem_audit = MemoryAuditLog() if self.ephemeral else None
         self.provider_factory = provider_factory
         self.ledger_path = ledger_path
         self._tasks: dict[str, dict] = {}
@@ -48,6 +50,12 @@ class TaskManager:
     def invalidate_config_cache(self) -> None:
         with self._lock:
             self._config_cache = None
+
+    def make_audit_log(self, secrets=None):
+        if self._mem_audit is not None:
+            self._mem_audit.update_secrets(secrets)
+            return self._mem_audit
+        return AuditLog(self.audit_path, extra_secrets=secrets)
 
     def _config(self) -> dict:
         if self.config is not None:
@@ -173,7 +181,7 @@ class TaskManager:
         try:
             cfg = self._config()
             secrets = configured_secrets(cfg)
-            audit = AuditLog(self.audit_path, extra_secrets=secrets)
+            audit = self.make_audit_log(secrets)
             provider = self._make_provider(cfg, provider_name, demo, audit)
             caps = cfg.get("spend_caps") or {}
             preset_id = get_preset(preset or cfg.get("preset") or "general")["id"]
@@ -232,6 +240,7 @@ class TaskManager:
                 preset=preset_id,
                 system_prompt=system_prompt or preset_override,
                 context_config=cfg.get("context") or {},
+                ephemeral=self.ephemeral,
                 # Demo tasks never spawn MCP servers.
                 mcp_servers=None if demo else (cfg.get("mcp_servers") or []))
             task["_agent"] = agent
@@ -438,7 +447,7 @@ class TaskManager:
                     agent.close()
                 except Exception:
                     pass
-        if re.fullmatch(r"[A-Za-z0-9_-]{1,64}", str(task_id)):
+        if not self.ephemeral and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", str(task_id)):
             try:
                 (self.session_dir / f"{task_id}.json").unlink(missing_ok=True)
             except OSError:
@@ -463,11 +472,13 @@ class TaskManager:
                         pass
 
     def verify_audit(self) -> dict:
+        if self._mem_audit is not None:
+            return self._mem_audit.verify_chain()
         return AuditLog(self.audit_path).verify_chain()
 
     def load_persisted_sessions(self, limit: int = 50) -> int:
         """Load persisted sessions from disk as read-only tasks."""
-        if not self.session_dir.exists():
+        if self.ephemeral or not self.session_dir.exists():
             return 0
         from .sessions import _ImportedAgent, validate_import
         files = []
@@ -625,5 +636,7 @@ class TaskManager:
         return {**ledger.status(), "entries": ledger.entries(limit)}
 
     def audit_tail(self, limit: int = 100) -> list[dict]:
+        if self._mem_audit is not None:
+            return self._mem_audit.tail(limit)
         secrets = configured_secrets(self._config())
         return AuditLog(self.audit_path, extra_secrets=secrets).tail(limit)
