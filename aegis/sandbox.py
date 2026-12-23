@@ -29,6 +29,7 @@ import os
 import platform
 import re
 import subprocess
+import sys
 import tempfile
 import threading
 from dataclasses import dataclass
@@ -191,6 +192,41 @@ def _masked_paths(workspace: Path,
 # Command construction (pure; unit-testable without the tools installed)
 # --------------------------------------------------------------------------
 
+def _interpreter_ro_binds(workspace) -> list:
+    """Read-only binds so the running Python works inside bwrap.
+
+    Only /usr (and friends) are bound by default, so an interpreter
+    installed elsewhere — CI toolcaches (/opt/hostedtoolcache/...),
+    venvs, pyenv — simply does not exist inside the sandbox and any
+    shell command invoking sys.executable dies with exit 127.
+    Bind the interpreter prefix(es) read-only, unless they are
+    already covered or would expose more than the interpreter
+    (the home directory itself, an ancestor of it, or /).
+    """
+    covered = ("/usr", "/bin", "/lib", "/lib64", "/sbin")
+    home = Path.home().resolve()
+    binds: list = []
+    for prefix in (sys.prefix, sys.base_prefix):
+        try:
+            p = Path(prefix).resolve()
+        except (OSError, RuntimeError):
+            continue
+        s = str(p)
+        if not p.is_dir() or s == p.anchor:
+            continue
+        if any(s == c or s.startswith(c + os.sep) for c in covered):
+            continue
+        if s == str(workspace) or s.startswith(str(workspace) + os.sep):
+            continue  # already bound read-write as the workspace
+        if s == str(home) or str(home).startswith(s + os.sep):
+            continue  # never bind home (or an ancestor of it) wholesale
+        if any(s == b or s.startswith(b + os.sep) for b in binds):
+            continue
+        binds = [b for b in binds if not b.startswith(s + os.sep)]
+        binds.append(s)
+    return binds
+
+
 def _bwrap_argv(binary, command, workspace, network, env, whitelist):
     argv = [binary, "--die-with-parent", "--new-session"]
     if network:
@@ -219,6 +255,10 @@ def _bwrap_argv(binary, command, workspace, network, env, whitelist):
     argv += ["--dev", "/dev", "--tmpfs", "/proc", "--tmpfs", "/tmp",
              "--dir", "/tmp/home",
              "--bind", str(workspace), str(workspace)]
+    # After the /tmp tmpfs so a venv under /tmp is not hidden by it;
+    # before secret masking so masking still wins inside the prefix.
+    for prefix in _interpreter_ro_binds(workspace):
+        argv += ["--ro-bind-try", prefix, prefix]
     files, dirs = _masked_paths(workspace, whitelist)
     for secret in files:
         argv += ["--ro-bind", "/dev/null", str(secret)]

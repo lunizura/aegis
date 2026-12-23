@@ -377,7 +377,7 @@ def test_server_gzip_and_files_pagination(perf_server):
 
 def test_frontend_perf_features_present():
     html = (Path(__file__).resolve().parent.parent
-            / "static" / "index.html").read_text()
+            / "static" / "index.html").read_text(encoding="utf-8")
     assert "scheduleRender" in html       # rAF-coalesced stream renders
     assert "requestAnimationFrame" in html
     assert "debounce" in html             # debounced input handlers

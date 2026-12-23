@@ -334,6 +334,28 @@ class _Handler(BaseHTTPRequestHandler):
                 unread = 1
             if unread and not getattr(self, "_body_consumed", False):
                 self.close_connection = True
+                self._drain_unread_body(unread)
+
+    def _drain_unread_body(self, unread: int) -> None:
+        """Discard a rejected request body before closing.
+
+        Closing with unread bytes in flight resets the connection
+        while the client is still sending, so the client dies with
+        BrokenPipeError and may never see the error response (seen
+        on macOS CI for the oversized-import rejection). Drain what
+        was declared, bounded in bytes and time so a trickling or
+        lying client cannot hold the handler thread.
+        """
+        remaining = min(unread, 8 * MAX_BODY)
+        try:
+            self.request.settimeout(2)
+            while remaining > 0:
+                chunk = self.rfile.read(min(65_536, remaining))
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+        except (OSError, ValueError):
+            pass
 
     do_PUT = do_DELETE = do_PATCH = do_HEAD = do_OPTIONS = _route
 
